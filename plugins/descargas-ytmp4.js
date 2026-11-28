@@ -3,21 +3,21 @@ import os from 'node:os';
 import path from 'node:path';
 import yts from 'yt-search';
 
-const MAX_SIZE_MB = 250;
+const MAX_SIZE_MB = 200;
 const MAX_SIZE_BYTES = MAX_SIZE_MB * 1024 * 1024;
 
 // Si el video pesa más de esto, se envía como documento
 const DOCUMENT_THRESHOLD_BYTES = 70 * 1024 * 1024;
 
-// Calidad preferida
+// Calidad fija
 const QUALITY = '720';
 
-// Reintentos cuando la API responde sin enlace
-const MAX_ATTEMPTS = 3;
-const RETRY_DELAY_MS = 4000;
+const API_BASE = 'https://api.orbitxspace.com';
+const API_RESOLVE = `${API_BASE}/youtube/resolve`;
 
-const API_ORIGIN = 'https://api.orbitxspace.com';
-const API_URL = `${API_ORIGIN}/youtube-mp4`;
+// /youtube/resolve no responde hasta que el archivo está listo: puede tardar minutos
+const RESOLVE_TIMEOUT = 300000;
+const DOWNLOAD_TIMEOUT = 300000;
 
 // Orden = prioridad: primero tu key, luego Russellxz
 const APIS = [
@@ -31,12 +31,6 @@ const APIS = [
     name: 'Russellxz',
     key: process.env.RUSSELLXZ_KEY || 'Russellxz'
   }
-];
-
-// Se prueba primero la calidad fija; si no hay enlace, la calidad por defecto de la API
-const REQUEST_VARIANTS = [
-  { quality: QUALITY, build: url => ({ url, quality: QUALITY }) },
-  { quality: null, build: url => ({ url }) }
 ];
 
 // Etiquetas técnicas que no queremos ver en el título
@@ -92,93 +86,6 @@ function getYouTubeUrl(value) {
   }
 }
 
-const sleep = milliseconds =>
-  new Promise(resolve => setTimeout(resolve, milliseconds));
-
-// Claves que normalmente contienen el enlace de descarga (en orden de prioridad)
-const PREFERRED_KEYS = [
-  'media',
-  'download',
-  'downloadurl',
-  'download_url',
-  'dl',
-  'link',
-  'file',
-  'video',
-  'url'
-];
-
-// Claves que NO son el video (miniaturas, portadas, etc.)
-const IGNORED_KEYS = [
-  'thumbnail',
-  'thumb',
-  'cover',
-  'image',
-  'poster',
-  'avatar',
-  'icon'
-];
-
-function isIgnoredValue(value) {
-  return /ytimg\.com|youtube\.com|youtu\.be/i.test(value);
-}
-
-// Busca el enlace: primero result.media (según la documentación), luego en toda la respuesta
-function findDownloadUrl(root) {
-  const media = root?.result?.media;
-
-  if (typeof media === 'string' && /^https?:\/\//i.test(media)) {
-    return media;
-  }
-
-  const candidates = [];
-
-  const walk = (node, key = '') => {
-    if (node == null) return;
-
-    if (typeof node === 'string') {
-      const lowerKey = key.toLowerCase();
-
-      if (IGNORED_KEYS.includes(lowerKey)) return;
-
-      const isAbsolute = /^https?:\/\//i.test(node);
-      const isRelative = node.startsWith('/') && node.length > 1;
-
-      if (isAbsolute && !isIgnoredValue(node)) {
-        candidates.push({ key: lowerKey, value: node });
-      } else if (isRelative && PREFERRED_KEYS.includes(lowerKey)) {
-        candidates.push({ key: lowerKey, value: API_ORIGIN + node });
-      }
-
-      return;
-    }
-
-    if (Array.isArray(node)) {
-      node.forEach(item => walk(item, key));
-      return;
-    }
-
-    if (typeof node === 'object') {
-      for (const [childKey, childValue] of Object.entries(node)) {
-        walk(childValue, childKey);
-      }
-    }
-  };
-
-  walk(root);
-
-  if (candidates.length === 0) return null;
-
-  const score = candidate => {
-    const index = PREFERRED_KEYS.indexOf(candidate.key);
-    return index === -1 ? PREFERRED_KEYS.length : index;
-  };
-
-  candidates.sort((a, b) => score(a) - score(b));
-
-  return candidates[0].value;
-}
-
 async function fetchWithTimeout(url, options, milliseconds) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), milliseconds);
@@ -190,109 +97,87 @@ async function fetchWithTimeout(url, options, milliseconds) {
   }
 }
 
-// Pide el enlace: prueba cada variante y reintenta si la API responde sin enlace
-async function requestVideoLink(api, youtubeUrl) {
-  let lastData = null;
-  let lastError = null;
+function isApiUrl(url = '') {
+  try {
+    return new URL(url).host === new URL(API_BASE).host;
+  } catch {
+    return false;
+  }
+}
 
-  for (const variant of REQUEST_VARIANTS) {
-    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-      try {
-        const response = await fetchWithTimeout(
-          API_URL,
-          {
-            method: 'POST',
-            headers: {
-              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-              Accept: 'application/json',
-              'Content-Type': 'application/json',
-              apikey: api.key
-            },
-            body: JSON.stringify(variant.build(youtubeUrl))
-          },
-          45000
-        );
+function absolutize(url) {
+  if (!url || typeof url !== 'string') return '';
+  return url.startsWith('/') ? API_BASE + url : url;
+}
 
-        if (!response.ok) {
-          const httpError = new Error(`HTTP ${response.status}.`);
-          httpError.status = response.status;
-          throw httpError;
-        }
+// media llega como { direct, dl_inline, dl_download }: se prueban en ese orden
+function mediaCandidates(result) {
+  const media = result?.media;
 
-        const data = await response.json();
-
-        if (data?.status === false) {
-          throw new Error(data?.message || 'La API respondió con error.');
-        }
-
-        const videoUrl = findDownloadUrl(data);
-
-        if (videoUrl) {
-          const quality =
-            variant.quality ||
-            data?.result?.defaults?.video_quality ||
-            'por defecto';
-
-          console.log(
-            `[YT-MP4] ${api.name}: enlace obtenido (${quality}, intento ${attempt}).`
-          );
-
-          return { data, videoUrl, quality };
-        }
-
-        lastData = data;
-        lastError = new Error('No devolvió enlace de descarga.');
-      } catch (error) {
-        lastError = error;
-
-        // Key inválida o sin permiso: no tiene sentido reintentar
-        if (error.status === 401 || error.status === 403) {
-          throw error;
-        }
-      }
-
-      if (attempt < MAX_ATTEMPTS) {
-        await sleep(RETRY_DELAY_MS);
-      }
-    }
+  if (typeof media === 'string') {
+    return [absolutize(media)].filter(Boolean);
   }
 
-  if (lastData) {
-    // Muestra la respuesta real para poder ajustar el plugin
-    console.warn(
-      `[YT-MP4] Respuesta de ${api.name} sin enlace:`,
-      JSON.stringify(lastData).slice(0, 1500)
+  const urls = [
+    absolutize(media?.direct),
+    absolutize(media?.dl_download),
+    absolutize(media?.dl_inline),
+    absolutize(media?.url || media?.download),
+    absolutize(result?.url || result?.download)
+  ];
+
+  return [...new Set(urls.filter(Boolean))];
+}
+
+// WhatsApp solo reproduce MP4: un WebM renombrado da "algo salió mal"
+function isMp4(filePath) {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    const buffer = Buffer.alloc(12);
+
+    try {
+      fs.readSync(fd, buffer, 0, 12, 0);
+    } finally {
+      fs.closeSync(fd);
+    }
+
+    return buffer.slice(4, 8).toString('latin1') === 'ftyp';
+  } catch {
+    return false;
+  }
+}
+
+async function downloadToFile(url, filePath, apiKey) {
+  const headers = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+    Accept: '*/*'
+  };
+
+  // Los enlaces de la propia API piden la key
+  if (isApiUrl(url)) headers.apikey = apiKey;
+
+  const response = await fetchWithTimeout(
+    url,
+    { headers, redirect: 'follow' },
+    DOWNLOAD_TIMEOUT
+  );
+
+  if (!response.ok) {
+    throw new Error(`HTTP ${response.status}.`);
+  }
+
+  // Si llega HTML o JSON es una página de error, no el archivo
+  const type = String(response.headers.get('content-type') || '');
+
+  if (/text\/html|application\/json/i.test(type)) {
+    throw new Error(
+      `El enlace no devolvió un archivo (${type.split(';')[0]}).`
     );
   }
 
-  throw lastError || new Error('No devolvió enlace de descarga.');
-}
+  const expected = Number(response.headers.get('content-length') || 0);
 
-async function downloadFromApi(api, youtubeUrl, tempDir) {
-  const filePath = path.join(tempDir, `video-${api.name}.mp4`);
-
-  const { data, videoUrl, quality } = await requestVideoLink(api, youtubeUrl);
-  const result = data?.result || {};
-
-  // 120 segundos para descargar el video desde el CDN
-  const videoResponse = await fetchWithTimeout(
-    videoUrl,
-    {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-        Accept: '*/*'
-      }
-    },
-    120000
-  );
-
-  if (!videoResponse.ok) {
-    throw new Error(`CDN HTTP ${videoResponse.status}.`);
-  }
-
-  const declaredSize = Number(videoResponse.headers.get('content-length'));
-
-  if (declaredSize > MAX_SIZE_BYTES) {
+  if (expected > MAX_SIZE_BYTES) {
     throw new Error(`Supera ${MAX_SIZE_MB} MB.`);
   }
 
@@ -300,7 +185,7 @@ async function downloadFromApi(api, youtubeUrl, tempDir) {
   let downloaded = 0;
 
   try {
-    for await (const chunk of videoResponse.body) {
+    for await (const chunk of response.body) {
       downloaded += chunk.length;
 
       if (downloaded > MAX_SIZE_BYTES) {
@@ -317,13 +202,112 @@ async function downloadFromApi(api, youtubeUrl, tempDir) {
     throw new Error('Descarga vacía.');
   }
 
+  // Si la conexión se corta a media descarga el archivo queda incompleto
+  if (expected && downloaded !== expected) {
+    throw new Error(`Descarga incompleta (${downloaded} de ${expected} bytes).`);
+  }
+
+  return downloaded;
+}
+
+// La API da varios enlaces para el mismo archivo: se prueba uno a uno
+async function downloadMedia(urls, filePath, apiKey) {
+  const backup = `${filePath}.alt`;
+  let lastError;
+
+  for (const url of urls) {
+    try {
+      const size = await downloadToFile(url, filePath, apiKey);
+
+      if (isMp4(filePath)) {
+        return { size, isMp4: true };
+      }
+
+      // Se descargó bien pero no es MP4: se guarda por si ningún otro enlace sirve
+      lastError = new Error('El enlace no devolvió un MP4.');
+      await fs.promises.rm(backup, { force: true });
+      await fs.promises.rename(filePath, backup);
+    } catch (error) {
+      lastError = error;
+      await fs.promises.rm(filePath, { force: true }).catch(() => {});
+    }
+  }
+
+  if (fs.existsSync(backup)) {
+    await fs.promises.rename(backup, filePath);
+    const stats = await fs.promises.stat(filePath);
+    return { size: stats.size, isMp4: false };
+  }
+
+  throw lastError || new Error('Sin enlaces de descarga.');
+}
+
+// POST /youtube/resolve: devuelve los enlaces cuando el archivo está listo
+async function resolveVideo(api, youtubeUrl) {
+  const response = await fetchWithTimeout(
+    API_RESOLVE,
+    {
+      method: 'POST',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+        Accept: 'application/json, */*',
+        'Content-Type': 'application/json',
+        apikey: api.key
+      },
+      body: JSON.stringify({
+        url: youtubeUrl,
+        type: 'video',
+        quality: QUALITY
+      })
+    },
+    RESOLVE_TIMEOUT
+  );
+
+  let data = null;
+
+  try {
+    data = await response.json();
+  } catch {
+    throw new Error(`Respuesta no JSON del servidor (HTTP ${response.status}).`);
+  }
+
+  const ok =
+    data?.status === true ||
+    data?.status === 'true' ||
+    data?.ok === true ||
+    data?.success === true;
+
+  if (!ok) {
+    throw new Error(data?.message || data?.error || `HTTP ${response.status}.`);
+  }
+
+  const result = data.result || data.data || data;
+  const candidates = mediaCandidates(result);
+
+  if (!candidates.length) {
+    console.warn(
+      `[YT-MP4] Respuesta de ${api.name} sin enlace:`,
+      JSON.stringify(data).slice(0, 1500)
+    );
+
+    throw new Error('La API no devolvió enlace de descarga.');
+  }
+
+  return { result, candidates };
+}
+
+async function downloadFromApi(api, youtubeUrl, tempDir) {
+  const filePath = path.join(tempDir, `video-${api.name}.mp4`);
+
+  const { result, candidates } = await resolveVideo(api, youtubeUrl);
+  const media = await downloadMedia(candidates, filePath, api.key);
+
   return {
     apiName: api.name,
     filePath,
-    size: downloaded,
-    quality,
+    size: media.size,
+    isMp4: media.isMp4,
     title: result.title,
-    author: result.author?.name,
     thumbnail: result.thumbnail || result.cover
   };
 }
@@ -334,7 +318,7 @@ async function getVideoFromApis(youtubeUrl, tempDir) {
 
   for (const api of APIS) {
     try {
-      console.log(`[YT-MP4] Probando ${api.name}...`);
+      console.log(`[YT-MP4] Probando ${api.name} (${QUALITY}p)...`);
       const result = await downloadFromApi(api, youtubeUrl, tempDir);
       console.log(`[YT-MP4] Descargado con ${api.name}.`);
       return result;
@@ -383,6 +367,10 @@ const handler = async (m, { conn, args }) => {
       url = searchData.url;
     }
 
+    // La API puede tardar un poco en preparar el archivo
+    await m.reply(`⏳ Preparando el video (${QUALITY}p), puede tardar un momento...`)
+      .catch(() => {});
+
     tempDir = await fs.promises.mkdtemp(
       path.join(os.tmpdir(), 'mp4-')
     );
@@ -392,18 +380,16 @@ const handler = async (m, { conn, args }) => {
     const title =
       cleanTitle(result.title || searchData?.title) || 'Video';
 
-    const channel =
-      result.author || searchData?.author?.name || 'Canal de YouTube';
-
-    const qualityLabel = /^\d+$/.test(result.quality)
-      ? `${result.quality}p`
-      : result.quality;
+    const channel = searchData?.author?.name || 'Canal de YouTube';
 
     const caption =
       `───「 *𝖸𝗈𝗎𝖳𝗎𝖻𝖾 𝖵𝗂𝖽𝖾𝗈* 」───\n\n` +
       `◈ *${title}*\n\n` +
+      (searchData?.timestamp
+        ? `↳ ✨ *𝖣𝗎𝗋𝖺𝖼𝗂𝗈́𝗇:* ${searchData.timestamp}\n`
+        : '') +
       `↳ 👤 *𝖢𝖺𝗇𝖺𝗅:* ${channel}\n` +
-      `↳ 🎞️ *𝖢𝖺𝗅𝗂𝖽𝖺𝖽:* ${qualityLabel}\n` +
+      `↳ 🎞️ *𝖢𝖺𝗅𝗂𝖽𝖺𝖽:* ${QUALITY}p\n` +
       `↳ 🔗 *𝖤𝗇𝗅𝖺𝖼𝖾:* ${url}\n\n` +
       `⚡ 𝖯𝖺𝗇𝗍𝗁𝖾𝗈𝗇 𝖡ot`;
 
@@ -412,29 +398,20 @@ const handler = async (m, { conn, args }) => {
       .trim()
       .slice(0, 150) || 'Video';
 
-    if (result.size > DOCUMENT_THRESHOLD_BYTES) {
-      await conn.sendMessage(
-        m.chat,
-        {
-          document: { url: result.filePath },
-          mimetype: 'video/mp4',
-          fileName: `${safeTitle}.mp4`,
-          caption
-        },
-        { quoted: m }
-      );
-    } else {
-      await conn.sendMessage(
-        m.chat,
-        {
-          video: { url: result.filePath },
-          mimetype: 'video/mp4',
-          fileName: `${safeTitle}.mp4`,
-          caption
-        },
-        { quoted: m }
-      );
-    }
+    // Si no es un MP4 real o pesa mucho, va como documento
+    const asDocument =
+      !result.isMp4 || result.size > DOCUMENT_THRESHOLD_BYTES;
+
+    await conn.sendMessage(
+      m.chat,
+      {
+        [asDocument ? 'document' : 'video']: { url: result.filePath },
+        mimetype: 'video/mp4',
+        fileName: `${safeTitle}.mp4`,
+        caption
+      },
+      { quoted: m }
+    );
 
     await m.react('✅').catch(() => {});
   } catch (error) {
