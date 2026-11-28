@@ -16,8 +16,12 @@ const DOCUMENT_THRESHOLD_BYTES = 70 * 1024 * 1024;
 // Calidad fija
 const QUALITY = '720';
 
-// true = siempre recodificar a H.264 + AAC (más lento, pero la opción más segura)
-const FORCE_REENCODE = false;
+// true = siempre recodificar a H.264 + AAC con parámetros seguros para WhatsApp
+// false = si ya es H.264 + AAC solo se reordena (más rápido, pero puede no reproducirse)
+const FORCE_REENCODE = true;
+
+// true = enviar siempre como documento (se descarga y se reproduce desde la galería)
+const SEND_AS_DOCUMENT = false;
 
 const API_BASE = 'https://api.orbitxspace.com';
 const API_RESOLVE = `${API_BASE}/youtube/resolve`;
@@ -156,13 +160,14 @@ function isMp4(filePath) {
 
 // ---------- compatibilidad con WhatsApp ----------
 
-// Lee los códecs del video y del audio
-async function probeCodecs(filePath) {
+// Lee los datos del video y del audio (también sirven para diagnosticar)
+async function probeFile(filePath) {
   const { stdout } = await execFileAsync(
     'ffprobe',
     [
       '-v', 'error',
-      '-show_entries', 'stream=codec_type,codec_name',
+      '-show_entries',
+      'stream=codec_type,codec_name,profile,level,pix_fmt,avg_frame_rate,width,height',
       '-of', 'json',
       filePath
     ],
@@ -170,42 +175,38 @@ async function probeCodecs(filePath) {
   );
 
   const streams = JSON.parse(stdout)?.streams || [];
+  const video = streams.find(s => s.codec_type === 'video');
+  const audio = streams.find(s => s.codec_type === 'audio');
 
-  return {
-    video: streams.find(s => s.codec_type === 'video')?.codec_name,
-    audio: streams.find(s => s.codec_type === 'audio')?.codec_name
-  };
+  return { video, audio };
 }
 
-// Deja el video como WhatsApp lo necesita: H.264 + AAC con el índice al inicio
+// Deja el video como WhatsApp lo necesita
 async function makeCompatible(inputPath, outputPath) {
   let canCopy = false;
 
-  if (!FORCE_REENCODE) {
-    try {
-      const codecs = await probeCodecs(inputPath);
+  try {
+    const info = await probeFile(inputPath);
 
-      console.log(
-        `[YT-MP4] Códecs del archivo: video=${codecs.video}, audio=${codecs.audio}`
-      );
+    console.log(
+      '[YT-MP4] Original:',
+      `video=${info.video?.codec_name}`,
+      `perfil=${info.video?.profile}`,
+      `nivel=${info.video?.level}`,
+      `pix_fmt=${info.video?.pix_fmt}`,
+      `fps=${info.video?.avg_frame_rate}`,
+      `${info.video?.width}x${info.video?.height}`,
+      `| audio=${info.audio?.codec_name}`
+    );
 
-      canCopy =
-        codecs.video === 'h264' &&
-        (!codecs.audio || codecs.audio === 'aac');
-    } catch (error) {
-      console.warn('[YT-MP4] No se pudo leer los códecs (¿ffprobe?):', error.message);
-    }
+    canCopy =
+      !FORCE_REENCODE &&
+      info.video?.codec_name === 'h264' &&
+      info.video?.pix_fmt === 'yuv420p' &&
+      (!info.audio || info.audio.codec_name === 'aac');
+  } catch (error) {
+    console.warn('[YT-MP4] No se pudo leer el archivo (¿ffprobe?):', error.message);
   }
-
-  const base = [
-    '-nostdin',
-    '-hide_banner',
-    '-loglevel', 'error',
-    '-y',
-    '-i', inputPath,
-    '-map', '0:v:0',
-    '-map', '0:a:0?'
-  ];
 
   const attempts = [];
 
@@ -214,24 +215,42 @@ async function makeCompatible(inputPath, outputPath) {
     attempts.push({
       mode: 'remux',
       timeout: 120000,
-      args: [...base, '-c', 'copy', '-movflags', '+faststart', outputPath]
+      args: [
+        '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
+        '-fflags', '+genpts',
+        '-i', inputPath,
+        '-map', '0:v:0',
+        '-map', '0:a:0?',
+        '-c', 'copy',
+        '-movflags', '+faststart',
+        outputPath
+      ]
     });
   }
 
-  // 2) Recodificar a H.264 + AAC
+  // 2) Recodificar con parámetros conservadores que WhatsApp siempre reproduce
   attempts.push({
     mode: 'recode',
     timeout: 600000,
     args: [
-      ...base,
-      '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+      '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
+      '-fflags', '+genpts',
+      '-i', inputPath,
+      '-map', '0:v:0',
+      '-map', '0:a:0?',
+      '-map_metadata', '-1',
+      '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
       '-c:v', 'libx264',
+      '-profile:v', 'main',
+      '-level:v', '4.1',
       '-preset', 'veryfast',
-      '-crf', '26',
+      '-crf', '24',
       '-pix_fmt', 'yuv420p',
       '-c:a', 'aac',
       '-b:a', '128k',
+      '-ar', '44100',
       '-ac', '2',
+      '-max_muxing_queue_size', '1024',
       '-movflags', '+faststart',
       outputPath
     ]
@@ -512,7 +531,9 @@ const handler = async (m, { conn, args }) => {
       videoSize = converted.size;
       videoOk = true;
 
-      console.log(`[YT-MP4] Video listo (${converted.mode}).`);
+      console.log(
+        `[YT-MP4] Video listo (${converted.mode}, ${(videoSize / 1024 / 1024).toFixed(1)} MB).`
+      );
     } catch (error) {
       // Sin ffmpeg o con error: se envía el original como documento
       console.warn('[YT-MP4] No se pudo convertir, se envía el original:', error.message);
@@ -539,8 +560,11 @@ const handler = async (m, { conn, args }) => {
       .trim()
       .slice(0, 150) || 'Video';
 
-    // Si no se pudo dejar compatible o pesa mucho, va como documento
-    const asDocument = !videoOk || videoSize > DOCUMENT_THRESHOLD_BYTES;
+    // Documento si se pidió así, si no se pudo dejar compatible o si pesa mucho
+    const asDocument =
+      SEND_AS_DOCUMENT ||
+      !videoOk ||
+      videoSize > DOCUMENT_THRESHOLD_BYTES;
 
     await conn.sendMessage(
       m.chat,
