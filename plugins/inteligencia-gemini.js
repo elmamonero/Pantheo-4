@@ -154,7 +154,7 @@ async function deliriusGPT(query, prompt) {
       'https://api.orbitxspace.com/ai/gemini',
       { q },
       {
-        headers: { apikey: 'sk_cec1e9cf-74bb-408f-9845-f1c4cf36843e' },
+        headers: { apikey: 'Russellxz' },
         timeout: 20000
       }
     )
