@@ -12,6 +12,34 @@ const MAX_SIZE_BYTES = MAX_SIZE_MB * 1024 * 1024;
 
 const APIS = [
   {
+    name: 'OrbitX',
+    method: 'POST',
+    url: 'https://api.orbitxspace.com/youtube-mp3',
+    headers: {
+      apikey:
+        process.env.ORBITX_KEY ||
+        'sk_cec1e9cf-74bb-408f-9845-f1c4cf36843e'
+    },
+    body: youtubeUrl => ({ url: youtubeUrl, format: 'mp3' }),
+    getAudioUrl: data => data?.result?.media,
+    getTitle: data => data?.result?.title,
+    getThumb: data => data?.result?.cover,
+    getDuration: data => data?.result?.duration
+  },
+  {
+    name: 'Russellxz',
+    method: 'POST',
+    url: 'https://api.orbitxspace.com/youtube-mp3',
+    headers: {
+      apikey: process.env.RUSSELLXZ_KEY || 'Russellxz'
+    },
+    body: youtubeUrl => ({ url: youtubeUrl, format: 'mp3' }),
+    getAudioUrl: data => data?.result?.media,
+    getTitle: data => data?.result?.title,
+    getThumb: data => data?.result?.cover,
+    getDuration: data => data?.result?.duration
+  },
+  {
     name: 'Delirius-Download',
     url: 'https://api.delirius.online/download/ytmp3?url=',
     getAudioUrl: data =>
@@ -153,21 +181,28 @@ async function downloadSingleApi(api, index, youtubeUrl, tempDir) {
   const inputPath = path.join(tempDir, `orig-${index}.bin`);
   const outputPath = path.join(tempDir, `audio-${index}.ogg`);
 
+  const isPost = api.method === 'POST';
+
   const key = api.params
     ? `&key=${encodeURIComponent(api.params)}`
     : '';
 
-  const endpoint =
-    `${api.url}${encodeURIComponent(youtubeUrl)}${key}`;
+  const endpoint = isPost
+    ? api.url
+    : `${api.url}${encodeURIComponent(youtubeUrl)}${key}`;
 
   // 20 segundos para recibir respuesta de la API
   const response = await fetchWithTimeout(
     endpoint,
     {
+      method: isPost ? 'POST' : 'GET',
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-        Accept: 'application/json'
-      }
+        Accept: 'application/json',
+        ...(isPost ? { 'Content-Type': 'application/json' } : {}),
+        ...(api.headers || {})
+      },
+      ...(isPost ? { body: JSON.stringify(api.body(youtubeUrl)) } : {})
     },
     20000
   );
