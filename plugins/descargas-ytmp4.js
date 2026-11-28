@@ -29,6 +29,13 @@ const APIS = [
   }
 ];
 
+// Formas de pedir el video, se prueban en orden hasta que una devuelva enlace
+const BODY_VARIANTS = [
+  url => ({ url, quality: QUALITY, format: 'mp4' }),
+  url => ({ url, video_quality: QUALITY, format: 'mp4' }),
+  url => ({ url, quality: QUALITY })
+];
+
 // Etiquetas técnicas que no queremos ver en el título
 const QUALITY_TAGS = [
   '(?:2160|1440|1080|720|480|360|240|144)p(?:60|30)?',
@@ -171,51 +178,70 @@ async function fetchWithTimeout(url, options, milliseconds) {
   }
 }
 
-async function downloadFromApi(api, youtubeUrl, tempDir) {
-  const filePath = path.join(tempDir, `video-${api.name}.mp4`);
+// Pide el enlace probando cada variante del cuerpo hasta que una funcione
+async function requestVideoLink(api, youtubeUrl) {
+  let lastData = null;
+  let lastError = null;
 
-  // 60 segundos para que la API procese el video
-  const response = await fetchWithTimeout(
-    API_URL,
-    {
-      method: 'POST',
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-        apikey: api.key
-      },
-      body: JSON.stringify({ url: youtubeUrl, quality: QUALITY })
-    },
-    60000
-  );
+  for (const [index, buildBody] of BODY_VARIANTS.entries()) {
+    try {
+      const response = await fetchWithTimeout(
+        API_URL,
+        {
+          method: 'POST',
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            apikey: api.key
+          },
+          body: JSON.stringify(buildBody(youtubeUrl))
+        },
+        45000
+      );
 
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}.`);
+      if (!response.ok) {
+        throw new Error(`HTTP ${response.status}.`);
+      }
+
+      const data = await response.json();
+
+      if (data?.status === false) {
+        throw new Error(data?.message || 'La API respondió con error.');
+      }
+
+      const videoUrl = findDownloadUrl(data);
+
+      if (videoUrl) {
+        console.log(
+          `[YT-MP4] ${api.name}: enlace obtenido con la variante ${index + 1}.`
+        );
+        return { data, videoUrl };
+      }
+
+      lastData = data;
+      lastError = new Error('No devolvió enlace de descarga.');
+    } catch (error) {
+      lastError = error;
+    }
   }
 
-  const data = await response.json();
-
-  if (data?.status === false) {
-    throw new Error(data?.message || 'La API respondió con error.');
-  }
-
-  const result = data?.result || {};
-  const videoUrl = findDownloadUrl(data);
-
-  if (!videoUrl) {
+  if (lastData) {
     // Muestra la respuesta real para poder ajustar el plugin
     console.warn(
       `[YT-MP4] Respuesta de ${api.name} sin enlace:`,
-      JSON.stringify(data).slice(0, 1500)
-    );
-
-    throw new Error(
-      'No devolvió enlace de descarga (campos: ' +
-      Object.keys(result).join(', ') +
-      ').'
+      JSON.stringify(lastData).slice(0, 1500)
     );
   }
+
+  throw lastError || new Error('No devolvió enlace de descarga.');
+}
+
+async function downloadFromApi(api, youtubeUrl, tempDir) {
+  const filePath = path.join(tempDir, `video-${api.name}.mp4`);
+
+  const { data, videoUrl } = await requestVideoLink(api, youtubeUrl);
+  const result = data?.result || {};
 
   // 120 segundos para descargar el video desde el CDN
   const videoResponse = await fetchWithTimeout(
