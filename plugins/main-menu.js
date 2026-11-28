@@ -175,6 +175,10 @@ ${readMore}
 ⠞🌿੭‎ ${usedPrefix}link
 ⠞🌿੭‎ ${usedPrefix}fantasmas
 
+↷✦; \`IA\` ❞ 🤖︵᷼ 
+⠞🤖੭‎ ${usedPrefix}gemini *pregunta*
+⠞🤖੭‎ ${usedPrefix}bot *texto*
+
 ↷✦; \`EFFECTS\` ❞ 🍃︵᷼ 
 ⠞🍃੭‎ ${usedPrefix}bass *vid*
 ⠞🍃੭‎ ${usedPrefix}blown *vid*
@@ -260,6 +264,7 @@ ${readMore}
 ↷✦; \`STICKERS\` ❞ 🦋︵᷼ 
 ⠞🦋੭‎ ${usedPrefix}sticker *img*
 ⠞🦋੭‎ ${usedPrefix}sticker *vid*
+⠞🦋੭‎ ${usedPrefix}stickeraudio
 ⠞🦋੭‎ ${usedPrefix}brat *texto*
 ⠞🦋੭‎ ${usedPrefix}qc *texto*
 ⠞🦋੭‎ ${usedPrefix}dado
