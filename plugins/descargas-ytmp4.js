@@ -12,7 +12,8 @@ const DOCUMENT_THRESHOLD_BYTES = 70 * 1024 * 1024;
 // Calidad fija
 const QUALITY = '720';
 
-const API_URL = 'https://api.orbitxspace.com/youtube-mp4';
+const API_ORIGIN = 'https://api.orbitxspace.com';
+const API_URL = `${API_ORIGIN}/youtube-mp4`;
 
 // Orden = prioridad: primero tu key, luego Russellxz
 const APIS = [
@@ -81,6 +82,84 @@ function getYouTubeUrl(value) {
   }
 }
 
+// Claves que normalmente contienen el enlace de descarga (en orden de prioridad)
+const PREFERRED_KEYS = [
+  'media',
+  'download',
+  'downloadurl',
+  'download_url',
+  'dl',
+  'link',
+  'file',
+  'video',
+  'url'
+];
+
+// Claves que NO son el video (miniaturas, portadas, etc.)
+const IGNORED_KEYS = [
+  'thumbnail',
+  'thumb',
+  'cover',
+  'image',
+  'poster',
+  'avatar',
+  'icon'
+];
+
+function isIgnoredValue(value) {
+  return /ytimg\.com|youtube\.com|youtu\.be/i.test(value);
+}
+
+// Recorre toda la respuesta y devuelve el mejor enlace de descarga
+function findDownloadUrl(root) {
+  const candidates = [];
+
+  const walk = (node, key = '') => {
+    if (node == null) return;
+
+    if (typeof node === 'string') {
+      const lowerKey = key.toLowerCase();
+
+      if (IGNORED_KEYS.includes(lowerKey)) return;
+
+      const isAbsolute = /^https?:\/\//i.test(node);
+      const isRelative = node.startsWith('/') && node.length > 1;
+
+      if (isAbsolute && !isIgnoredValue(node)) {
+        candidates.push({ key: lowerKey, value: node });
+      } else if (isRelative && PREFERRED_KEYS.includes(lowerKey)) {
+        candidates.push({ key: lowerKey, value: API_ORIGIN + node });
+      }
+
+      return;
+    }
+
+    if (Array.isArray(node)) {
+      node.forEach(item => walk(item, key));
+      return;
+    }
+
+    if (typeof node === 'object') {
+      for (const [childKey, childValue] of Object.entries(node)) {
+        walk(childValue, childKey);
+      }
+    }
+  };
+
+  walk(root);
+
+  if (candidates.length === 0) return null;
+
+  const score = candidate => {
+    const index = PREFERRED_KEYS.indexOf(candidate.key);
+    return index === -1 ? PREFERRED_KEYS.length : index;
+  };
+
+  candidates.sort((a, b) => score(a) - score(b));
+
+  return candidates[0].value;
+}
+
 async function fetchWithTimeout(url, options, milliseconds) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), milliseconds);
@@ -122,16 +201,20 @@ async function downloadFromApi(api, youtubeUrl, tempDir) {
   }
 
   const result = data?.result || {};
-
-  const videoUrl =
-    result.media ||
-    result.download ||
-    result.dl ||
-    result.url ||
-    data?.download;
+  const videoUrl = findDownloadUrl(data);
 
   if (!videoUrl) {
-    throw new Error('No devolvió enlace de descarga.');
+    // Muestra la respuesta real para poder ajustar el plugin
+    console.warn(
+      `[YT-MP4] Respuesta de ${api.name} sin enlace:`,
+      JSON.stringify(data).slice(0, 1500)
+    );
+
+    throw new Error(
+      'No devolvió enlace de descarga (campos: ' +
+      Object.keys(result).join(', ') +
+      ').'
+    );
   }
 
   // 120 segundos para descargar el video desde el CDN
