@@ -94,15 +94,29 @@ const APIS = [
   }
 ];
 
-// Etiquetas de calidad que no queremos ver en el título
-const QUALITY_TAGS =
-  '(?:2160|1440|1080|720|480|360|240|144)p(?:60|30)?|(?:4|8)k|f?hd|uhd|hq|audio\\s*hq';
+// Etiquetas técnicas que no queremos ver en el título
+const QUALITY_TAGS = [
+  '(?:2160|1440|1080|720|480|360|240|144)p(?:60|30)?',
+  '(?:4|8)k',
+  'f?hd',
+  'uhd',
+  'hq',
+  'audio\\s*hq',
+  '\\d{2,3}\\s*fps',
+  'h\\.?26[45]',
+  'x26[45]',
+  'hevc',
+  'avc1?',
+  'vp0?9',
+  'mp[34]',
+  'webm'
+].join('|');
 
 function cleanTitle(title) {
   const tag = `(?:${QUALITY_TAGS})`;
 
   return String(title || '')
-    // (1080p), [HD], {4K 60fps}, (1080p HD), etc.
+    // (1080p h264), [HD], {4K 60fps}, etc.
     .replace(
       new RegExp(
         `[\\(\\[\\{]\\s*${tag}(?:[\\s,/|·-]+${tag})*\\s*[\\)\\]\\}]`,
@@ -112,6 +126,8 @@ function cleanTitle(title) {
     )
     // etiquetas sueltas
     .replace(new RegExp(`\\b${tag}\\b`, 'gi'), '')
+    // paréntesis o corchetes que hayan quedado vacíos
+    .replace(/[\(\[\{]\s*[\)\]\}]/g, '')
     // espacios dobles y separadores colgando al final
     .replace(/\s{2,}/g, ' ')
     .replace(/\s*[-–|·]\s*$/, '')
