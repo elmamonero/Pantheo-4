@@ -23,7 +23,7 @@ const handler = async (m, { conn, usedPrefix, isPrems }) => {
 
     const text = `╭━━━〔 *${botname}* 〕━━━⬣
 ┃ 👋 *${saludo}*, ${taguser}
-┃ 👑 Creador: wa.me/50587489794
+┃ 👑 Creador: wa.me/50577835757
 ╰━━━━━━━━━━━━━━⬣
 
 ╭━━━〔 *ESTADÍSTICAS* 〕━━━⬣
