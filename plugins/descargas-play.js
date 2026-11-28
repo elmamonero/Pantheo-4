@@ -94,6 +94,30 @@ const APIS = [
   }
 ];
 
+// Etiquetas de calidad que no queremos ver en el título
+const QUALITY_TAGS =
+  '(?:2160|1440|1080|720|480|360|240|144)p(?:60|30)?|(?:4|8)k|f?hd|uhd|hq|audio\\s*hq';
+
+function cleanTitle(title) {
+  const tag = `(?:${QUALITY_TAGS})`;
+
+  return String(title || '')
+    // (1080p), [HD], {4K 60fps}, (1080p HD), etc.
+    .replace(
+      new RegExp(
+        `[\\(\\[\\{]\\s*${tag}(?:[\\s,/|·-]+${tag})*\\s*[\\)\\]\\}]`,
+        'gi'
+      ),
+      ''
+    )
+    // etiquetas sueltas
+    .replace(new RegExp(`\\b${tag}\\b`, 'gi'), '')
+    // espacios dobles y separadores colgando al final
+    .replace(/\s{2,}/g, ' ')
+    .replace(/\s*[-–|·]\s*$/, '')
+    .trim();
+}
+
 function formatDuration(duration) {
   if (!duration) return '00:00';
 
@@ -330,7 +354,9 @@ const handler = async (m, { conn, args }) => {
 
     const result = await getAudioFromApis(url, tempDir);
 
-    const title = result.title || searchData?.title || 'Audio';
+    const title =
+      cleanTitle(result.title || searchData?.title) || 'Audio';
+
     const thumbnail = result.thumbnail ||
       searchData?.thumbnail ||
       searchData?.image;
