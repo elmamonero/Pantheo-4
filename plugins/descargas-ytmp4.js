@@ -9,8 +9,12 @@ const MAX_SIZE_BYTES = MAX_SIZE_MB * 1024 * 1024;
 // Si el video pesa más de esto, se envía como documento
 const DOCUMENT_THRESHOLD_BYTES = 70 * 1024 * 1024;
 
-// Calidad fija
+// Calidad preferida
 const QUALITY = '720';
+
+// Reintentos cuando la API responde sin enlace
+const MAX_ATTEMPTS = 3;
+const RETRY_DELAY_MS = 4000;
 
 const API_ORIGIN = 'https://api.orbitxspace.com';
 const API_URL = `${API_ORIGIN}/youtube-mp4`;
@@ -29,11 +33,10 @@ const APIS = [
   }
 ];
 
-// Formas de pedir el video, se prueban en orden hasta que una devuelva enlace
-const BODY_VARIANTS = [
-  url => ({ url, quality: QUALITY, format: 'mp4' }),
-  url => ({ url, video_quality: QUALITY, format: 'mp4' }),
-  url => ({ url, quality: QUALITY })
+// Se prueba primero la calidad fija; si no hay enlace, la calidad por defecto de la API
+const REQUEST_VARIANTS = [
+  { quality: QUALITY, build: url => ({ url, quality: QUALITY }) },
+  { quality: null, build: url => ({ url }) }
 ];
 
 // Etiquetas técnicas que no queremos ver en el título
@@ -89,6 +92,9 @@ function getYouTubeUrl(value) {
   }
 }
 
+const sleep = milliseconds =>
+  new Promise(resolve => setTimeout(resolve, milliseconds));
+
 // Claves que normalmente contienen el enlace de descarga (en orden de prioridad)
 const PREFERRED_KEYS = [
   'media',
@@ -117,8 +123,14 @@ function isIgnoredValue(value) {
   return /ytimg\.com|youtube\.com|youtu\.be/i.test(value);
 }
 
-// Recorre toda la respuesta y devuelve el mejor enlace de descarga
+// Busca el enlace: primero result.media (según la documentación), luego en toda la respuesta
 function findDownloadUrl(root) {
+  const media = root?.result?.media;
+
+  if (typeof media === 'string' && /^https?:\/\//i.test(media)) {
+    return media;
+  }
+
   const candidates = [];
 
   const walk = (node, key = '') => {
@@ -178,51 +190,70 @@ async function fetchWithTimeout(url, options, milliseconds) {
   }
 }
 
-// Pide el enlace probando cada variante del cuerpo hasta que una funcione
+// Pide el enlace: prueba cada variante y reintenta si la API responde sin enlace
 async function requestVideoLink(api, youtubeUrl) {
   let lastData = null;
   let lastError = null;
 
-  for (const [index, buildBody] of BODY_VARIANTS.entries()) {
-    try {
-      const response = await fetchWithTimeout(
-        API_URL,
-        {
-          method: 'POST',
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-            Accept: 'application/json',
-            'Content-Type': 'application/json',
-            apikey: api.key
+  for (const variant of REQUEST_VARIANTS) {
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+      try {
+        const response = await fetchWithTimeout(
+          API_URL,
+          {
+            method: 'POST',
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+              Accept: 'application/json',
+              'Content-Type': 'application/json',
+              apikey: api.key
+            },
+            body: JSON.stringify(variant.build(youtubeUrl))
           },
-          body: JSON.stringify(buildBody(youtubeUrl))
-        },
-        45000
-      );
-
-      if (!response.ok) {
-        throw new Error(`HTTP ${response.status}.`);
-      }
-
-      const data = await response.json();
-
-      if (data?.status === false) {
-        throw new Error(data?.message || 'La API respondió con error.');
-      }
-
-      const videoUrl = findDownloadUrl(data);
-
-      if (videoUrl) {
-        console.log(
-          `[YT-MP4] ${api.name}: enlace obtenido con la variante ${index + 1}.`
+          45000
         );
-        return { data, videoUrl };
+
+        if (!response.ok) {
+          const httpError = new Error(`HTTP ${response.status}.`);
+          httpError.status = response.status;
+          throw httpError;
+        }
+
+        const data = await response.json();
+
+        if (data?.status === false) {
+          throw new Error(data?.message || 'La API respondió con error.');
+        }
+
+        const videoUrl = findDownloadUrl(data);
+
+        if (videoUrl) {
+          const quality =
+            variant.quality ||
+            data?.result?.defaults?.video_quality ||
+            'por defecto';
+
+          console.log(
+            `[YT-MP4] ${api.name}: enlace obtenido (${quality}, intento ${attempt}).`
+          );
+
+          return { data, videoUrl, quality };
+        }
+
+        lastData = data;
+        lastError = new Error('No devolvió enlace de descarga.');
+      } catch (error) {
+        lastError = error;
+
+        // Key inválida o sin permiso: no tiene sentido reintentar
+        if (error.status === 401 || error.status === 403) {
+          throw error;
+        }
       }
 
-      lastData = data;
-      lastError = new Error('No devolvió enlace de descarga.');
-    } catch (error) {
-      lastError = error;
+      if (attempt < MAX_ATTEMPTS) {
+        await sleep(RETRY_DELAY_MS);
+      }
     }
   }
 
@@ -240,7 +271,7 @@ async function requestVideoLink(api, youtubeUrl) {
 async function downloadFromApi(api, youtubeUrl, tempDir) {
   const filePath = path.join(tempDir, `video-${api.name}.mp4`);
 
-  const { data, videoUrl } = await requestVideoLink(api, youtubeUrl);
+  const { data, videoUrl, quality } = await requestVideoLink(api, youtubeUrl);
   const result = data?.result || {};
 
   // 120 segundos para descargar el video desde el CDN
@@ -290,6 +321,7 @@ async function downloadFromApi(api, youtubeUrl, tempDir) {
     apiName: api.name,
     filePath,
     size: downloaded,
+    quality,
     title: result.title,
     author: result.author?.name,
     thumbnail: result.thumbnail || result.cover
@@ -302,7 +334,7 @@ async function getVideoFromApis(youtubeUrl, tempDir) {
 
   for (const api of APIS) {
     try {
-      console.log(`[YT-MP4] Probando ${api.name} (${QUALITY}p)...`);
+      console.log(`[YT-MP4] Probando ${api.name}...`);
       const result = await downloadFromApi(api, youtubeUrl, tempDir);
       console.log(`[YT-MP4] Descargado con ${api.name}.`);
       return result;
@@ -363,11 +395,15 @@ const handler = async (m, { conn, args }) => {
     const channel =
       result.author || searchData?.author?.name || 'Canal de YouTube';
 
+    const qualityLabel = /^\d+$/.test(result.quality)
+      ? `${result.quality}p`
+      : result.quality;
+
     const caption =
       `───「 *𝖸𝗈𝗎𝖳𝗎𝖻𝖾 𝖵𝗂𝖽𝖾𝗈* 」───\n\n` +
       `◈ *${title}*\n\n` +
       `↳ 👤 *𝖢𝖺𝗇𝖺𝗅:* ${channel}\n` +
-      `↳ 🎞️ *𝖢𝖺𝗅𝗂𝖽𝖺𝖽:* ${QUALITY}p\n` +
+      `↳ 🎞️ *𝖢𝖺𝗅𝗂𝖽𝖺𝖽:* ${qualityLabel}\n` +
       `↳ 🔗 *𝖤𝗇𝗅𝖺𝖼𝖾:* ${url}\n\n` +
       `⚡ 𝖯𝖺𝗇𝗍𝗁𝖾𝗈𝗇 𝖡ot`;
 
