@@ -5,7 +5,7 @@ global.iaMemory = global.iaMemory || {}
 global.iaLastReply = global.iaLastReply || {}
 
 const API_URL = 'https://api.orbitxspace.com/ai/gemini'
-const API_KEY = 'sk_cec1e9cf-74bb-408f-9845-f1c4cf36843e'
+const API_KEY = 'Russellxz'
 const CREATOR = 'PantheonShop'
 const MAX_HISTORY = 10      // mensajes guardados por chat (usuario + bot)
 const MAX_SAVED_CHARS = 700 // máximo de caracteres guardados por respuesta del bot
