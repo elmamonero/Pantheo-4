@@ -144,13 +144,35 @@ handler.command = ['bot', 'pantheon']
 
 export default handler
 
+// --- API: Orbit (Gemini) ---
+// Define tu key en config.js: global.orbitApiKey = 'tu_key'
+// o como variable de entorno: ORBIT_API_KEY
 async function deliriusGPT(query, prompt) {
   try {
-    const url = `https://api.delirius.online/ia/gptprompt?text=${encodeURIComponent(query)}&prompt=${encodeURIComponent(prompt)}`
-    const { data } = await axios.get(url, { timeout: 10000 })
-    return data?.data || data?.result || data?.response || 'Qué pereza responderte, cállate ya.'
+    const q = `${prompt}\n\nMensaje del usuario: ${query}`
+
+    const { data } = await axios.post(
+      'https://api.orbitxspace.com/ai/gemini',
+      { q },
+      {
+        headers: { apikey: global.orbitApiKey || process.env.ORBIT_API_KEY },
+        timeout: 20000
+      }
+    )
+
+    let text = data?.result?.response || ''
+
+    // Limpiar enlaces basura de googleusercontent y formato markdown
+    text = text
+      .replace(/https?:\/\/googleusercontent\.com\/\S+/gi, '')
+      .replace(/^#{1,6}\s*/gm, '')
+      .replace(/^---+$/gm, '')
+      .replace(/\*\*(.*?)\*\*/g, '$1')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim()
+
+    return text || 'Qué pereza responderte, cállate ya.'
   } catch (error) {
     throw error
   }
 }
-
