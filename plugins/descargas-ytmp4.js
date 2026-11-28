@@ -336,6 +336,22 @@ async function makeCompatible(inputPath, outputPath) {
 
 // ---------- descarga ----------
 
+// Acepta tanto streams de Node (node-fetch) como ReadableStream web (fetch nativo)
+function toNodeStream(body) {
+  if (!body) return null;
+
+  // node-fetch: ya es un stream de Node (PassThrough, Readable...)
+  if (typeof body.pipe === 'function') return body;
+
+  // fetch nativo: ReadableStream web
+  if (typeof body.getReader === 'function') return Readable.fromWeb(body);
+
+  // Cualquier otro iterable asíncrono
+  if (typeof body[Symbol.asyncIterator] === 'function') return Readable.from(body);
+
+  return null;
+}
+
 async function downloadToFile(url, filePath, apiKey) {
   const headers = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
@@ -370,7 +386,9 @@ async function downloadToFile(url, filePath, apiKey) {
     throw new Error(`Supera ${MAX_SIZE_MB} MB.`);
   }
 
-  if (!response.body) {
+  const source = toNodeStream(response.body);
+
+  if (!source) {
     throw new Error('Descarga vacía.');
   }
 
@@ -391,7 +409,7 @@ async function downloadToFile(url, filePath, apiKey) {
 
   // Streams con backpressure: más rápido y sin esperar cada chunk
   await pipeline(
-    Readable.fromWeb(response.body),
+    source,
     counter,
     fs.createWriteStream(filePath, { highWaterMark: 1024 * 1024 })
   );
