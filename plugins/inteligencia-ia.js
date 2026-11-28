@@ -178,7 +178,7 @@ INSTRUCCIONES:
 
 handler.help = ['ia <pregunta>', 'gemini <pregunta>']
 handler.tags = ['ai']
-handler.command = ['ia', 'gemini', 'ai']
+handler.command = ['ia', 'gemini', 'ai', 'geminis']
 handler.register = true
 
 export default handler
