@@ -15,13 +15,12 @@ const MAX_SIZE_BYTES = MAX_SIZE_MB * 1024 * 1024;
 // Si el video pesa más de esto, se envía como documento
 const DOCUMENT_THRESHOLD_BYTES = 70 * 1024 * 1024;
 
-// Calidad que se pide a la API (más baja = descarga más rápida)
-// Si la API rechaza este valor, prueba con '720'
-const QUALITY = '480';
+// Calidad que se pide a la API. Valores que acepta: 360 y 720 (480 da "Calidad inválida").
+// 360 = más rápido y liviano | 720 = mejor imagen pero más lento
+const QUALITY = '360';
 
-// Altura máxima al recodificar (más baja = conversión y envío más rápidos)
-// 480 = buen equilibrio | 360 = aún más rápido | 720 = como antes
-const MAX_HEIGHT = 480;
+// Altura máxima al recodificar (nunca agranda el video, solo lo reduce si hace falta)
+const MAX_HEIGHT = 360;
 
 // true = siempre recodificar (lento, pero a prueba de todo)
 // false = solo se recodifica si hace falta (videos fragmentados o incompatibles)
@@ -687,7 +686,7 @@ const handler = async (m, { conn, args }) => {
     }
 
     // La API puede tardar un poco en preparar el archivo
-    await m.reply(`⏳ Preparando el video (${QUALITY}p), puede tardar un momento...`)
+    await m.reply('⏳ Preparando el video, puede tardar un momento...')
       .catch(() => {});
 
     tempDir = await fs.promises.mkdtemp(
@@ -703,6 +702,7 @@ const handler = async (m, { conn, args }) => {
     let videoPath = result.filePath;
     let videoSize = result.size;
     let videoOk = false;
+    let qualityLabel = `${QUALITY}p`;
 
     const tConvert = Date.now();
 
@@ -715,6 +715,11 @@ const handler = async (m, { conn, args }) => {
       videoPath = converted.filePath;
       videoSize = converted.size;
       videoOk = true;
+
+      // Si se recodificó, el video quedó como máximo a MAX_HEIGHT
+      if (converted.mode === 'recode') {
+        qualityLabel = `${Math.min(MAX_HEIGHT, Number(QUALITY))}p`;
+      }
 
       console.log(
         `[YT-MP4] Video listo (${converted.mode}, ${(videoSize / 1024 / 1024).toFixed(1)} MB).`
@@ -738,7 +743,7 @@ const handler = async (m, { conn, args }) => {
         ? `↳ ✨ *𝖣𝗎𝗋𝖺𝖼𝗂𝗈́𝗇:* ${searchData.timestamp}\n`
         : '') +
       `↳ 👤 *𝖢𝖺𝗇𝖺𝗅:* ${channel}\n` +
-      `↳ 🎞️ *𝖢𝖺𝗅𝗂𝖽𝖺𝖽:* ${QUALITY}p\n` +
+      `↳ 🎞️ *𝖢𝖺𝗅𝗂𝖽𝖺𝖽:* ${qualityLabel}\n` +
       `↳ 🔗 *𝖤𝗇𝗅𝖺𝖼𝖾:* ${url}\n\n` +
       `⚡ 𝖯𝖺𝗇𝗍𝗁𝖾𝗈𝗇 𝖡ot`;
 
