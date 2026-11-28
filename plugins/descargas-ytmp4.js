@@ -18,9 +18,14 @@ const DOCUMENT_THRESHOLD_BYTES = 70 * 1024 * 1024;
 // Calidad fija
 const QUALITY = '720';
 
-// true = siempre recodificar (lento)
-// false = solo se recodifica si el video no es compatible con WhatsApp (rápido)
+// true = siempre recodificar (lento, pero a prueba de todo)
+// false = remux rápido cuando se puede; solo recodifica si hace falta
 const FORCE_REENCODE = false;
+
+// Velocidad/peso de la recodificación (último recurso)
+// ultrafast = el más rápido (archivo algo más grande) | veryfast = más lento y más pequeño
+const RECODE_PRESET = 'ultrafast';
+const RECODE_CRF = '28';
 
 // true = enviar siempre como documento (se descarga y se reproduce desde la galería)
 const SEND_AS_DOCUMENT = false;
@@ -162,36 +167,45 @@ function isMp4(filePath) {
 
 // ---------- compatibilidad con WhatsApp ----------
 
-// Lee los datos del video y del audio (también sirven para diagnosticar)
+// Lee los datos del video, del audio y la duración total
 async function probeFile(filePath) {
   const { stdout } = await execFileAsync(
     'ffprobe',
     [
       '-v', 'error',
       '-show_entries',
-      'stream=codec_type,codec_name,profile,level,pix_fmt,avg_frame_rate,width,height',
+      'stream=codec_type,codec_name,profile,level,pix_fmt,avg_frame_rate,width,height:format=duration',
       '-of', 'json',
       filePath
     ],
     { timeout: 30000, maxBuffer: 1024 * 1024 }
   );
 
-  const streams = JSON.parse(stdout)?.streams || [];
+  const data = JSON.parse(stdout);
+  const streams = data?.streams || [];
   const video = streams.find(s => s.codec_type === 'video');
   const audio = streams.find(s => s.codec_type === 'audio');
+  const duration = Number(data?.format?.duration) || 0;
 
-  return { video, audio };
+  return { video, audio, duration };
 }
 
-// ¿El índice (moov) está antes de los datos (mdat)? Si sí, no hace falta reordenar
-function hasFastStart(filePath) {
+// Revisa la estructura del MP4:
+//  - fastStart: el índice (moov) está antes de los datos (mdat)
+//  - fragmented: tiene fragmentos (moof). WhatsApp NO reproduce estos (se queda en 0:00)
+function inspectMp4(filePath) {
   let fd;
+
+  const info = { fastStart: false, fragmented: false };
 
   try {
     fd = fs.openSync(filePath, 'r');
     const total = fs.fstatSync(fd).size;
     const buf = Buffer.alloc(16);
+
     let pos = 0;
+    let moovAt = -1;
+    let mdatAt = -1;
 
     while (pos + 8 <= total) {
       fs.readSync(fd, buf, 0, 16, pos);
@@ -199,8 +213,13 @@ function hasFastStart(filePath) {
       let size = buf.readUInt32BE(0);
       const type = buf.toString('latin1', 4, 8);
 
-      if (type === 'moov') return true;
-      if (type === 'mdat') return false;
+      if (type === 'moov' && moovAt === -1) moovAt = pos;
+      if (type === 'mdat' && mdatAt === -1) mdatAt = pos;
+
+      if (type === 'moof' || type === 'sidx') {
+        info.fragmented = true;
+        break;
+      }
 
       if (size === 1) size = Number(buf.readBigUInt64BE(8));
       else if (size === 0) break;
@@ -210,11 +229,29 @@ function hasFastStart(filePath) {
       pos += size;
     }
 
-    return false;
+    info.fastStart = moovAt !== -1 && (mdatAt === -1 || moovAt < mdatAt);
   } catch {
-    return false;
+    // se deja el resultado por defecto (no confiable)
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
+  }
+
+  return info;
+}
+
+// Comprueba que el archivo final sí se va a reproducir en WhatsApp
+async function validateOutput(filePath) {
+  if (!isMp4(filePath)) return false;
+
+  const structure = inspectMp4(filePath);
+
+  if (structure.fragmented || !structure.fastStart) return false;
+
+  try {
+    const info = await probeFile(filePath);
+    return Boolean(info.video) && info.duration > 0;
+  } catch {
+    return false;
   }
 }
 
@@ -222,35 +259,58 @@ function hasFastStart(filePath) {
 async function makeCompatible(inputPath, outputPath) {
   let videoOk = false;
   let audioOk = false;
+  let alreadyGood = false;
 
   try {
     const info = await probeFile(inputPath);
+    const structure = inspectMp4(inputPath);
 
     console.log(
       '[YT-MP4] Original:',
       `video=${info.video?.codec_name}`,
       `perfil=${info.video?.profile}`,
+      `nivel=${info.video?.level}`,
       `pix_fmt=${info.video?.pix_fmt}`,
       `fps=${info.video?.avg_frame_rate}`,
       `${info.video?.width}x${info.video?.height}`,
-      `| audio=${info.audio?.codec_name}`
+      `| audio=${info.audio?.codec_name}`,
+      `| duración=${info.duration}s`,
+      `| fragmentado=${structure.fragmented}`,
+      `| faststart=${structure.fastStart}`
     );
+
+    // Frames por segundo (viene como "30/1", "30000/1001", etc.)
+    const [num, den] = String(info.video?.avg_frame_rate || '0/1').split('/').map(Number);
+    const fps = den ? num / den : 0;
 
     videoOk =
       !FORCE_REENCODE &&
       info.video?.codec_name === 'h264' &&
       info.video?.pix_fmt === 'yuv420p' &&
       /^(constrained baseline|baseline|main|high)$/i.test(info.video?.profile || '') &&
+      Number(info.video?.level) > 0 &&
+      Number(info.video?.level) <= 42 &&
+      fps > 0 &&
+      fps <= 60 &&
       info.video?.width % 2 === 0 &&
       info.video?.height % 2 === 0;
 
     audioOk = !info.audio || info.audio.codec_name === 'aac';
+
+    // Ya es perfecto: normal (no fragmentado), con duración e índice al inicio
+    alreadyGood =
+      videoOk &&
+      audioOk &&
+      info.duration > 0 &&
+      !structure.fragmented &&
+      structure.fastStart &&
+      isMp4(inputPath);
   } catch (error) {
     console.warn('[YT-MP4] No se pudo leer el archivo (¿ffprobe?):', error.message);
   }
 
-  // 0) Ya es compatible y con índice al inicio: no se toca nada (instantáneo)
-  if (videoOk && audioOk && isMp4(inputPath) && hasFastStart(inputPath)) {
+  // 0) Ya es compatible: no se toca nada (instantáneo)
+  if (alreadyGood) {
     const stats = await fs.promises.stat(inputPath);
     return { filePath: inputPath, size: stats.size, mode: 'direct' };
   }
@@ -265,17 +325,20 @@ async function makeCompatible(inputPath, outputPath) {
 
   const attempts = [];
 
-  // 1) Video H.264 válido: se copia el video y solo se convierte el audio si hace falta (muy rápido)
+  // 1) Video H.264 válido: se copia el video (arregla fragmentados y tiempos, tarda segundos)
   if (videoOk) {
     attempts.push({
       mode: audioOk ? 'remux' : 'remux+audio',
       timeout: 120000,
       args: [
         ...base,
+        '-map_metadata', '-1',
         '-c:v', 'copy',
+        '-tag:v', 'avc1',
         ...(audioOk
           ? ['-c:a', 'copy']
           : ['-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2']),
+        '-avoid_negative_ts', 'make_zero',
         '-movflags', '+faststart',
         outputPath
       ]
@@ -293,14 +356,15 @@ async function makeCompatible(inputPath, outputPath) {
       '-c:v', 'libx264',
       '-profile:v', 'main',
       '-level:v', '4.1',
-      '-preset', 'veryfast',
-      '-crf', '26',
+      '-preset', RECODE_PRESET,
+      '-crf', RECODE_CRF,
       '-threads', '0',
       '-c:a', 'aac',
       '-b:a', '128k',
       '-ar', '44100',
       '-ac', '2',
       '-max_muxing_queue_size', '1024',
+      '-avoid_negative_ts', 'make_zero',
       '-movflags', '+faststart',
       outputPath
     ]
@@ -319,8 +383,13 @@ async function makeCompatible(inputPath, outputPath) {
 
       const stats = await fs.promises.stat(outputPath);
 
-      if (stats.size === 0 || !isMp4(outputPath)) {
-        throw new Error('El archivo convertido no es válido.');
+      if (stats.size === 0) {
+        throw new Error('El archivo convertido está vacío.');
+      }
+
+      // Se comprueba que el resultado sí sea reproducible (duración, sin fragmentos, índice al inicio)
+      if (!(await validateOutput(outputPath))) {
+        throw new Error('El archivo convertido no pasó la validación.');
       }
 
       return { filePath: outputPath, size: stats.size, mode: attempt.mode };
@@ -593,7 +662,7 @@ const handler = async (m, { conn, args }) => {
 
     const result = await getVideoFromApis(url, tempDir);
 
-    // Se deja el archivo compatible con WhatsApp (H.264 + AAC, índice al inicio)
+    // Se deja el archivo compatible con WhatsApp (H.264 + AAC, MP4 normal, índice al inicio)
     let videoPath = result.filePath;
     let videoSize = result.size;
     let videoOk = false;
