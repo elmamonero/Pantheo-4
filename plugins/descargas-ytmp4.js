@@ -15,8 +15,13 @@ const MAX_SIZE_BYTES = MAX_SIZE_MB * 1024 * 1024;
 // Si el video pesa más de esto, se envía como documento
 const DOCUMENT_THRESHOLD_BYTES = 70 * 1024 * 1024;
 
-// Calidad fija
-const QUALITY = '720';
+// Calidad que se pide a la API (más baja = descarga más rápida)
+// Si la API rechaza este valor, prueba con '720'
+const QUALITY = '480';
+
+// Altura máxima al recodificar (más baja = conversión y envío más rápidos)
+// 480 = buen equilibrio | 360 = aún más rápido | 720 = como antes
+const MAX_HEIGHT = 480;
 
 // true = siempre recodificar (lento, pero a prueba de todo)
 // false = solo se recodifica si hace falta (videos fragmentados o incompatibles)
@@ -131,6 +136,11 @@ function isApiUrl(url = '') {
 function absolutize(url) {
   if (!url || typeof url !== 'string') return '';
   return url.startsWith('/') ? API_BASE + url : url;
+}
+
+// Segundos transcurridos desde un instante (para los logs de tiempos)
+function secondsSince(start) {
+  return ((Date.now() - start) / 1000).toFixed(1);
 }
 
 // media llega como { direct, dl_inline, dl_download }: se prueban en ese orden
@@ -367,13 +377,14 @@ async function makeCompatible(inputPath, outputPath) {
   }
 
   // 2) Recodificar: regenera todos los tiempos (así WhatsApp sí reproduce el video)
+  //    Se reduce a MAX_HEIGHT como máximo (nunca se agranda) y se mantienen medidas pares
   attempts.push({
     mode: 'recode',
     timeout: 600000,
     args: [
       ...base,
       '-map_metadata', '-1',
-      '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
+      '-vf', `scale=-2:min(${MAX_HEIGHT}\\,ih),format=yuv420p`,
       '-r', String(targetFps(fps)),
       '-c:v', 'libx264',
       '-profile:v', 'main',
@@ -683,12 +694,17 @@ const handler = async (m, { conn, args }) => {
       path.join(os.tmpdir(), 'mp4-')
     );
 
+    // 1) Descarga desde la API
+    const tDownload = Date.now();
     const result = await getVideoFromApis(url, tempDir);
+    const downloadTime = secondsSince(tDownload);
 
-    // Se deja el archivo compatible con WhatsApp (H.264 + AAC, MP4 normal, índice al inicio)
+    // 2) Se deja el archivo compatible con WhatsApp (H.264 + AAC, MP4 normal, índice al inicio)
     let videoPath = result.filePath;
     let videoSize = result.size;
     let videoOk = false;
+
+    const tConvert = Date.now();
 
     try {
       const converted = await makeCompatible(
@@ -707,6 +723,8 @@ const handler = async (m, { conn, args }) => {
       // Sin ffmpeg o con error: se envía el original como documento
       console.warn('[YT-MP4] No se pudo convertir, se envía el original:', error.message);
     }
+
+    const convertTime = secondsSince(tConvert);
 
     const title =
       cleanTitle(result.title || searchData?.title) || 'Video';
@@ -735,6 +753,9 @@ const handler = async (m, { conn, args }) => {
       !videoOk ||
       videoSize > DOCUMENT_THRESHOLD_BYTES;
 
+    // 3) Envío a WhatsApp
+    const tSend = Date.now();
+
     await conn.sendMessage(
       m.chat,
       {
@@ -744,6 +765,10 @@ const handler = async (m, { conn, args }) => {
         caption
       },
       { quoted: m }
+    );
+
+    console.log(
+      `[YT-MP4] Tiempos → descarga: ${downloadTime}s | conversión: ${convertTime}s | envío: ${secondsSince(tSend)}s`
     );
 
     await m.react('✅').catch(() => {});
