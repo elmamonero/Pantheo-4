@@ -16,9 +16,15 @@ import { promisify } from 'util'
 import webp from 'node-webpmux'
 
 const execFileAsync = promisify(execFile)
+
+// Duración máxima (segundos) del sticker y del audio. Si el video dura más,
+// solo se toma esta parte. Bájalo (p. ej. 30) para que todo sea más rápido.
 const MAX_DURATION = 60
 const SESSION_SECONDS = 60
 const MAX_STICKER_BYTES = 900 * 1024
+
+// Nivel de compresión de libwebp (0 = más rápido y más pesado, 6 = más lento y más liviano)
+const WEBP_COMPRESSION_LEVEL = 2
 
 // "chat:remitente" → { stickerBuffer, isAnimated, visualSeconds, expiresAt, processing, timer }
 const sessions = new Map()
@@ -71,6 +77,7 @@ async function withRetry(fn, tries = 3) {
 
 // ================= Helpers =================
 const randomFileName = (ext) => `${Crypto.randomBytes(6).readUIntLE(0, 6).toString(36)}.${ext}`
+const secondsSince = (start) => ((Date.now() - start) / 1000).toFixed(1)
 
 // Detecta qué es un mensaje (m o m.quoted) en el formato de tu bot
 function detect(obj) {
@@ -157,32 +164,46 @@ async function imageToWebp(media) {
   }))
 }
 
+// Perfiles [fps, calidad] de mejor a peor. Cuanto más largo el video, más abajo se empieza,
+// para no gastar intentos que seguro pesarían más de MAX_STICKER_BYTES.
+function perfilesPara(seconds) {
+  if (seconds <= 5) return [[20, 50], [20, 38], [15, 32], [15, 24], [12, 18], [10, 12]]
+  if (seconds <= 10) return [[20, 40], [15, 32], [15, 24], [12, 18], [10, 12], [8, 8]]
+  if (seconds <= 25) return [[12, 28], [12, 20], [10, 14], [8, 10], [6, 6]]
+  return [[10, 16], [8, 10], [6, 7], [5, 5], [4, 4]]
+}
+
 async function videoToWebp(media, seconds = MAX_DURATION) {
   return withRetry(() => withWorkDir(async (dir) => {
     const tmpIn = path.join(dir, randomFileName('mp4'))
     const tmpOut = path.join(dir, randomFileName('webp'))
     await fs.promises.writeFile(tmpIn, media)
 
-    // Lienzo siempre 512x512 (si no, WhatsApp lo muestra mal). Se prioriza la fluidez:
-    // primero se baja la calidad y solo al final los fps.
-    const perfiles = seconds <= 10
-      ? [[20, 50], [20, 38], [15, 32], [15, 24], [12, 18], [10, 12]]
-      : seconds <= 25
-        ? [[15, 40], [15, 30], [12, 24], [12, 18], [10, 12], [8, 8]]
-        : [[12, 30], [12, 22], [10, 16], [8, 10], [6, 6]]
-
+    // Lienzo siempre 512x512 (si no, WhatsApp lo muestra mal).
+    const perfiles = perfilesPara(seconds)
     let out = null
-    for (const [fps, q] of perfiles) {
+    let i = 0
+
+    while (i < perfiles.length) {
+      const [fps, q] = perfiles[i]
+
+      // -t antes de -i: ffmpeg solo lee y decodifica la parte permitida del video
       await execFileAsync('ffmpeg', [
-        '-y', '-i', tmpIn, '-t', String(seconds),
+        '-y', '-t', String(seconds), '-i', tmpIn,
         '-vf', `fps=${fps},${VF_BASE}`,
-        '-c:v', 'libwebp', '-lossless', '0', '-compression_level', '4',
+        '-c:v', 'libwebp', '-lossless', '0',
+        '-compression_level', String(WEBP_COMPRESSION_LEVEL),
         '-q:v', String(q), '-loop', '0', '-preset', 'default',
         '-an', '-fps_mode', 'passthrough', tmpOut
       ], { maxBuffer: 1024 * 1024 * 20 })
+
       out = await fs.promises.readFile(tmpOut)
       if (out.length <= MAX_STICKER_BYTES) break
+
+      // Si se pasó por mucho, se salta un perfil extra para ahorrar un intento
+      i += out.length > MAX_STICKER_BYTES * 2 ? 2 : 1
     }
+
     return out
   }))
 }
@@ -226,11 +247,12 @@ async function toOggOpus(buffer, ext, maxSeconds) {
 
     let stderr = ''
     try {
+      // -t antes de -i: solo se procesa la parte permitida del audio
       ({ stderr } = await execFileAsync('ffmpeg', [
-        '-y', '-i', tmpIn, '-vn', '-map', '0:a:0', '-t', String(maxSeconds),
+        '-y', '-t', String(maxSeconds), '-i', tmpIn, '-vn', '-map', '0:a:0',
         '-af', 'aresample=48000:async=1:first_pts=0',
         '-c:a', 'libopus', '-b:a', '48k', '-vbr', 'on',
-        '-compression_level', '10', '-ac', '1', '-ar', '48000',
+        '-compression_level', '5', '-ac', '1', '-ar', '48000',
         '-application', 'audio', '-avoid_negative_ts', 'make_zero',
         '-f', 'ogg', tmpOut
       ], { maxBuffer: 1024 * 1024 * 20 }))
@@ -250,6 +272,7 @@ async function toOggOpus(buffer, ext, maxSeconds) {
 }
 
 async function buildAudioMessage(conn, buffer, ext, fallbackSeconds = 0, maxSeconds = MAX_DURATION) {
+  const t = Date.now()
   const { prepareWAMessageMedia } = await getBaileys()
   const limit = Math.max(1, Math.min(MAX_DURATION, Math.round(maxSeconds) || MAX_DURATION))
   const { ogg, realSeconds } = await toOggOpus(buffer, ext, limit)
@@ -264,6 +287,8 @@ async function buildAudioMessage(conn, buffer, ext, fallbackSeconds = 0, maxSeco
   audioMessage.seconds = Math.max(1, Math.min(limit, Math.round(sec)))
   audioMessage.ptt = false
   audioMessage.mimetype = 'audio/ogg; codecs=opus'
+
+  console.log(`[ssa] Audio listo y subido en ${secondsSince(t)}s`)
   return audioMessage
 }
 
@@ -312,9 +337,9 @@ function firstFrameLength(buf) {
   return null
 }
 
-async function sendAudioSticker(conn, m, stickerBuffer, isAnimated, audioMessage) {
-  await ensurePatched()
-  const { prepareWAMessageMedia, generateMessageIDV2, generateMessageID } = await getBaileys()
+// Sube el sticker a WhatsApp (se puede hacer mientras el audio aún se procesa)
+async function prepareStickerMessage(conn, stickerBuffer, isAnimated) {
+  const { prepareWAMessageMedia } = await getBaileys()
 
   const prepared = await prepareWAMessageMedia({ sticker: stickerBuffer }, { upload: conn.waUploadToServer })
   const sticker = prepared?.stickerMessage
@@ -325,6 +350,15 @@ async function sendAudioSticker(conn, m, stickerBuffer, isAnimated, audioMessage
   sticker.height = 512
   const frame = isAnimated ? firstFrameLength(stickerBuffer) : null
   if (frame) sticker.firstFrameLength = frame
+
+  return sticker
+}
+
+async function sendAudioSticker(conn, m, stickerBuffer, isAnimated, audioMessage, preparedSticker = null) {
+  await ensurePatched()
+  const { generateMessageIDV2, generateMessageID } = await getBaileys()
+
+  const sticker = preparedSticker || await prepareStickerMessage(conn, stickerBuffer, isAnimated)
 
   if (m.key?.id && m.message) {
     sticker.contextInfo = {
@@ -384,9 +418,16 @@ async function consumeSession(conn, m, session, audioInfo) {
   session.processing = true
   await react(conn, m, '🛠️')
   try {
+    const t = Date.now()
+
+    // El sticker se sube mientras el audio se convierte
+    const stickerP = prepareStickerMessage(conn, session.stickerBuffer, session.isAnimated).catch(() => null)
     const buf = await download(audioInfo)
     const audioMessage = await buildAudioMessage(conn, buf, audioExt(audioInfo), audioInfo.seconds, session.visualSeconds)
-    await sendAudioSticker(conn, m, session.stickerBuffer, session.isAnimated, audioMessage)
+
+    await sendAudioSticker(conn, m, session.stickerBuffer, session.isAnimated, audioMessage, await stickerP)
+    console.log(`[ssa] Sticker enviado (sesión) en ${secondsSince(t)}s`)
+
     clearSession(key)
     await react(conn, m, '✅')
   } catch (err) {
@@ -453,41 +494,85 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 
   try {
     await react(conn, m, '🛠️')
+    const t0 = Date.now()
 
     const visualBuf = await download(visual)
 
-    const visualSeconds = visual.kind === 'video'
-      ? Math.max(1, Math.min(MAX_DURATION, Math.round(await videoSeconds(visualBuf, visual.seconds || MAX_DURATION))))
-      : MAX_DURATION
-    const stickerBuffer = await buildSticker(visualBuf, visual.kind, visualSeconds)
-    const isAnimated = visual.kind === 'video' || isWebpAnimated(stickerBuffer)
-
-    // Imagen/video propio + respondiendo a un audio → directo
-    if (visual === own && quot?.kind === 'audio') {
-      const audioBuf = await download(quot)
-      const audioMessage = await buildAudioMessage(conn, audioBuf, audioExt(quot), quot.seconds, visualSeconds)
-      await sendAudioSticker(conn, m, stickerBuffer, isAnimated, audioMessage)
-      clearSession(key)
-      return react(conn, m, '✅')
-    }
-
-    // Video → usa su propio audio
+    // Duración real del video (si el mensaje ya la trae, no se lanza otro ffmpeg)
+    let realSeconds = 0
     if (visual.kind === 'video') {
-      try {
-        const audioMessage = await buildAudioMessage(conn, visualBuf, 'mp4', visual.seconds, visualSeconds)
-        await sendAudioSticker(conn, m, stickerBuffer, true, audioMessage)
-        clearSession(key)
-        return react(conn, m, '✅')
-      } catch (e) {
-        if (e?.message !== 'NO_AUDIO') throw e
-        await react(conn, m, '🎧')
-        return startSession(conn, m, stickerBuffer, true, pref, command, visualSeconds)
-      }
+      const known = Number(visual.seconds) || 0
+      realSeconds = known > 0 ? known : await videoSeconds(visualBuf, MAX_DURATION)
     }
 
-    // Imagen / sticker → esperar audio
-    await react(conn, m, '🎧')
-    return startSession(conn, m, stickerBuffer, isAnimated, pref, command)
+    // Si el video es más largo de lo permitido, solo se toma la parte permitida
+    const visualSeconds = visual.kind === 'video'
+      ? Math.max(1, Math.min(MAX_DURATION, Math.round(realSeconds)))
+      : MAX_DURATION
+
+    if (visual.kind === 'video' && realSeconds > MAX_DURATION + 0.5) {
+      m.reply(`✂️ *El video dura ${Math.round(realSeconds)} s.* Solo usaré los primeros *${MAX_DURATION} s* (el máximo permitido).`).catch(() => {})
+    }
+
+    // 1) Sticker (conversión + sube a WhatsApp) en paralelo con el audio
+    const makeSticker = async () => {
+      const t = Date.now()
+      const buf = await buildSticker(visualBuf, visual.kind, visualSeconds)
+      const isAnimated = visual.kind === 'video' || isWebpAnimated(buf)
+      console.log(`[ssa] Sticker convertido en ${secondsSince(t)}s (${(buf.length / 1024).toFixed(0)} KB)`)
+      return { buf, isAnimated }
+    }
+
+    const stickerP = makeSticker()
+    const preparedP = stickerP
+      .then((s) => prepareStickerMessage(conn, s.buf, s.isAnimated))
+      .catch(() => null)
+
+    // 2) Audio: el del propio video, o el del mensaje al que se responde
+    const usesQuotedAudio = visual === own && quot?.kind === 'audio'
+
+    let audioP = null
+    if (usesQuotedAudio) {
+      audioP = download(quot).then((audioBuf) =>
+        buildAudioMessage(conn, audioBuf, audioExt(quot), quot.seconds, visualSeconds)
+      )
+    } else if (visual.kind === 'video') {
+      audioP = buildAudioMessage(conn, visualBuf, 'mp4', visual.seconds, visualSeconds)
+    }
+
+    if (audioP) {
+      audioP = audioP.then(
+        (audioMessage) => ({ audioMessage }),
+        (error) => ({ error })
+      )
+    }
+
+    const sticker = await stickerP
+
+    // Imagen / sticker sin audio → esperar audio
+    if (!audioP) {
+      await react(conn, m, '🎧')
+      return startSession(conn, m, sticker.buf, sticker.isAnimated, pref, command)
+    }
+
+    const audio = await audioP
+
+    if (audio.error) {
+      // Video sin audio → se guarda el sticker y se espera un audio
+      if (audio.error?.message === 'NO_AUDIO' && visual.kind === 'video' && !usesQuotedAudio) {
+        await react(conn, m, '🎧')
+        return startSession(conn, m, sticker.buf, true, pref, command, visualSeconds)
+      }
+      throw audio.error
+    }
+
+    const tSend = Date.now()
+    await sendAudioSticker(conn, m, sticker.buf, sticker.isAnimated, audio.audioMessage, await preparedP)
+
+    console.log(`[ssa] Tiempos → total: ${secondsSince(t0)}s | envío final: ${secondsSince(tSend)}s`)
+
+    clearSession(key)
+    return react(conn, m, '✅')
   } catch (err) {
     console.error('[ssa] Error:', err)
     await m.reply('❌ *Hubo un error al crear el sticker con audio.*')
