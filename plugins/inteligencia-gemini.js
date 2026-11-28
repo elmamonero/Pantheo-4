@@ -127,7 +127,8 @@ INSTRUCCIONES:
 
     await conn.reply(m.chat, responseText, m)
   } catch (error) {
-    console.error(error)
+    // Solo el mensaje, para no imprimir headers ni la API key en consola
+    console.error(error.message)
     const respuestasError = [
       `Ni para escribir un mensaje sirves.`,
       `El sistema falló de ver lo que escribiste.`,
@@ -145,8 +146,6 @@ handler.command = ['bot', 'pantheon']
 export default handler
 
 // --- API: Orbit (Gemini) ---
-// Define tu key en config.js: global.orbitApiKey = 'tu_key'
-// o como variable de entorno: ORBIT_API_KEY
 async function deliriusGPT(query, prompt) {
   try {
     const q = `${prompt}\n\nMensaje del usuario: ${query}`
@@ -155,7 +154,7 @@ async function deliriusGPT(query, prompt) {
       'https://api.orbitxspace.com/ai/gemini',
       { q },
       {
-        headers: { apikey: global.orbitApiKey || process.env.ORBIT_API_KEY },
+        headers: { apikey: 'sk_cec1e9cf-74bb-408f-9845-f1c4cf36843e' },
         timeout: 20000
       }
     )
