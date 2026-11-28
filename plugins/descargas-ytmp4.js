@@ -3,6 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { pipeline } from 'node:stream/promises';
+import { Readable, Transform } from 'node:stream';
 import yts from 'yt-search';
 
 const execFileAsync = promisify(execFile);
@@ -16,9 +18,9 @@ const DOCUMENT_THRESHOLD_BYTES = 70 * 1024 * 1024;
 // Calidad fija
 const QUALITY = '720';
 
-// true = siempre recodificar a H.264 + AAC con parámetros seguros para WhatsApp
-// false = si ya es H.264 + AAC solo se reordena (más rápido, pero puede no reproducirse)
-const FORCE_REENCODE = true;
+// true = siempre recodificar (lento)
+// false = solo se recodifica si el video no es compatible con WhatsApp (rápido)
+const FORCE_REENCODE = false;
 
 // true = enviar siempre como documento (se descarga y se reproduce desde la galería)
 const SEND_AS_DOCUMENT = false;
@@ -181,9 +183,45 @@ async function probeFile(filePath) {
   return { video, audio };
 }
 
-// Deja el video como WhatsApp lo necesita
+// ¿El índice (moov) está antes de los datos (mdat)? Si sí, no hace falta reordenar
+function hasFastStart(filePath) {
+  let fd;
+
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const total = fs.fstatSync(fd).size;
+    const buf = Buffer.alloc(16);
+    let pos = 0;
+
+    while (pos + 8 <= total) {
+      fs.readSync(fd, buf, 0, 16, pos);
+
+      let size = buf.readUInt32BE(0);
+      const type = buf.toString('latin1', 4, 8);
+
+      if (type === 'moov') return true;
+      if (type === 'mdat') return false;
+
+      if (size === 1) size = Number(buf.readBigUInt64BE(8));
+      else if (size === 0) break;
+
+      if (size < 8) break;
+
+      pos += size;
+    }
+
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+}
+
+// Deja el video como WhatsApp lo necesita, con lo mínimo de trabajo posible
 async function makeCompatible(inputPath, outputPath) {
-  let canCopy = false;
+  let videoOk = false;
+  let audioOk = false;
 
   try {
     const info = await probeFile(inputPath);
@@ -192,60 +230,72 @@ async function makeCompatible(inputPath, outputPath) {
       '[YT-MP4] Original:',
       `video=${info.video?.codec_name}`,
       `perfil=${info.video?.profile}`,
-      `nivel=${info.video?.level}`,
       `pix_fmt=${info.video?.pix_fmt}`,
       `fps=${info.video?.avg_frame_rate}`,
       `${info.video?.width}x${info.video?.height}`,
       `| audio=${info.audio?.codec_name}`
     );
 
-    canCopy =
+    videoOk =
       !FORCE_REENCODE &&
       info.video?.codec_name === 'h264' &&
       info.video?.pix_fmt === 'yuv420p' &&
-      (!info.audio || info.audio.codec_name === 'aac');
+      /^(constrained baseline|baseline|main|high)$/i.test(info.video?.profile || '') &&
+      info.video?.width % 2 === 0 &&
+      info.video?.height % 2 === 0;
+
+    audioOk = !info.audio || info.audio.codec_name === 'aac';
   } catch (error) {
     console.warn('[YT-MP4] No se pudo leer el archivo (¿ffprobe?):', error.message);
   }
 
+  // 0) Ya es compatible y con índice al inicio: no se toca nada (instantáneo)
+  if (videoOk && audioOk && isMp4(inputPath) && hasFastStart(inputPath)) {
+    const stats = await fs.promises.stat(inputPath);
+    return { filePath: inputPath, size: stats.size, mode: 'direct' };
+  }
+
+  const base = [
+    '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
+    '-fflags', '+genpts',
+    '-i', inputPath,
+    '-map', '0:v:0',
+    '-map', '0:a:0?'
+  ];
+
   const attempts = [];
 
-  // 1) Mismo contenido, solo se reordena el archivo (rápido)
-  if (canCopy) {
+  // 1) Video H.264 válido: se copia el video y solo se convierte el audio si hace falta (muy rápido)
+  if (videoOk) {
     attempts.push({
-      mode: 'remux',
+      mode: audioOk ? 'remux' : 'remux+audio',
       timeout: 120000,
       args: [
-        '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
-        '-fflags', '+genpts',
-        '-i', inputPath,
-        '-map', '0:v:0',
-        '-map', '0:a:0?',
-        '-c', 'copy',
+        ...base,
+        '-c:v', 'copy',
+        ...(audioOk
+          ? ['-c:a', 'copy']
+          : ['-c:a', 'aac', '-b:a', '128k', '-ar', '44100', '-ac', '2']),
         '-movflags', '+faststart',
         outputPath
       ]
     });
   }
 
-  // 2) Recodificar con parámetros conservadores que WhatsApp siempre reproduce
+  // 2) Último recurso: recodificar con parámetros conservadores
   attempts.push({
     mode: 'recode',
     timeout: 600000,
     args: [
-      '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
-      '-fflags', '+genpts',
-      '-i', inputPath,
-      '-map', '0:v:0',
-      '-map', '0:a:0?',
+      ...base,
       '-map_metadata', '-1',
       '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
       '-c:v', 'libx264',
       '-profile:v', 'main',
       '-level:v', '4.1',
       '-preset', 'veryfast',
-      '-crf', '24',
-      '-pix_fmt', 'yuv420p',
+      '-crf', '26',
+      '-threads', '0',
       '-c:a', 'aac',
       '-b:a', '128k',
       '-ar', '44100',
@@ -320,22 +370,31 @@ async function downloadToFile(url, filePath, apiKey) {
     throw new Error(`Supera ${MAX_SIZE_MB} MB.`);
   }
 
-  const file = await fs.promises.open(filePath, 'w');
+  if (!response.body) {
+    throw new Error('Descarga vacía.');
+  }
+
   let downloaded = 0;
 
-  try {
-    for await (const chunk of response.body) {
+  // Cuenta los bytes y corta si se pasa del límite
+  const counter = new Transform({
+    transform(chunk, _encoding, callback) {
       downloaded += chunk.length;
 
       if (downloaded > MAX_SIZE_BYTES) {
-        throw new Error(`Supera ${MAX_SIZE_MB} MB.`);
+        return callback(new Error(`Supera ${MAX_SIZE_MB} MB.`));
       }
 
-      await file.writeFile(chunk);
+      callback(null, chunk);
     }
-  } finally {
-    await file.close();
-  }
+  });
+
+  // Streams con backpressure: más rápido y sin esperar cada chunk
+  await pipeline(
+    Readable.fromWeb(response.body),
+    counter,
+    fs.createWriteStream(filePath, { highWaterMark: 1024 * 1024 })
+  );
 
   if (downloaded === 0) {
     throw new Error('Descarga vacía.');
