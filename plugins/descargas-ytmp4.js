@@ -19,10 +19,15 @@ const DOCUMENT_THRESHOLD_BYTES = 70 * 1024 * 1024;
 const QUALITY = '720';
 
 // true = siempre recodificar (lento, pero a prueba de todo)
-// false = remux rápido cuando se puede; solo recodifica si hace falta
+// false = solo se recodifica si hace falta (videos fragmentados o incompatibles)
 const FORCE_REENCODE = false;
 
-// Velocidad/peso de la recodificación (último recurso)
+// Los videos fragmentados (DASH) hacen que WhatsApp se quede en 0:00 aunque se haga remux.
+// false = los fragmentados se recodifican directo (recomendado)
+// true  = se intenta remux primero (rápido, pero puede dejar el video en 0:00)
+const REMUX_FRAGMENTED = false;
+
+// Velocidad/peso de la recodificación
 // ultrafast = el más rápido (archivo algo más grande) | veryfast = más lento y más pequeño
 const RECODE_PRESET = 'ultrafast';
 const RECODE_CRF = '28';
@@ -192,7 +197,7 @@ async function probeFile(filePath) {
 
 // Revisa la estructura del MP4:
 //  - fastStart: el índice (moov) está antes de los datos (mdat)
-//  - fragmented: tiene fragmentos (moof). WhatsApp NO reproduce estos (se queda en 0:00)
+//  - fragmented: tiene fragmentos (moof). WhatsApp se queda en 0:00 con estos
 function inspectMp4(filePath) {
   let fd;
 
@@ -255,15 +260,34 @@ async function validateOutput(filePath) {
   }
 }
 
+// Convierte "135540000/5653147" en un número de fps
+function parseFps(value) {
+  const [num, den] = String(value || '0/1').split('/').map(Number);
+  return den ? num / den : 0;
+}
+
+// FPS constante estándar para la recodificación (24, 25 o 30)
+function targetFps(fps) {
+  if (!fps || fps < 1) return 30;
+  if (fps <= 24.5) return 24;
+  if (fps <= 27) return 25;
+  return 30;
+}
+
 // Deja el video como WhatsApp lo necesita, con lo mínimo de trabajo posible
 async function makeCompatible(inputPath, outputPath) {
   let videoOk = false;
   let audioOk = false;
   let alreadyGood = false;
+  let fragmented = false;
+  let fps = 0;
 
   try {
     const info = await probeFile(inputPath);
     const structure = inspectMp4(inputPath);
+
+    fragmented = structure.fragmented;
+    fps = parseFps(info.video?.avg_frame_rate);
 
     console.log(
       '[YT-MP4] Original:',
@@ -271,17 +295,13 @@ async function makeCompatible(inputPath, outputPath) {
       `perfil=${info.video?.profile}`,
       `nivel=${info.video?.level}`,
       `pix_fmt=${info.video?.pix_fmt}`,
-      `fps=${info.video?.avg_frame_rate}`,
+      `fps=${fps.toFixed(3)}`,
       `${info.video?.width}x${info.video?.height}`,
       `| audio=${info.audio?.codec_name}`,
       `| duración=${info.duration}s`,
       `| fragmentado=${structure.fragmented}`,
       `| faststart=${structure.fastStart}`
     );
-
-    // Frames por segundo (viene como "30/1", "30000/1001", etc.)
-    const [num, den] = String(info.video?.avg_frame_rate || '0/1').split('/').map(Number);
-    const fps = den ? num / den : 0;
 
     videoOk =
       !FORCE_REENCODE &&
@@ -325,8 +345,9 @@ async function makeCompatible(inputPath, outputPath) {
 
   const attempts = [];
 
-  // 1) Video H.264 válido: se copia el video (arregla fragmentados y tiempos, tarda segundos)
-  if (videoOk) {
+  // 1) Remux (copia el video, tarda segundos). Con videos fragmentados no sirve en WhatsApp,
+  //    por eso solo se intenta si NO está fragmentado o si REMUX_FRAGMENTED = true
+  if (videoOk && (!fragmented || REMUX_FRAGMENTED)) {
     attempts.push({
       mode: audioOk ? 'remux' : 'remux+audio',
       timeout: 120000,
@@ -345,7 +366,7 @@ async function makeCompatible(inputPath, outputPath) {
     });
   }
 
-  // 2) Último recurso: recodificar con parámetros conservadores
+  // 2) Recodificar: regenera todos los tiempos (así WhatsApp sí reproduce el video)
   attempts.push({
     mode: 'recode',
     timeout: 600000,
@@ -353,12 +374,14 @@ async function makeCompatible(inputPath, outputPath) {
       ...base,
       '-map_metadata', '-1',
       '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p',
+      '-r', String(targetFps(fps)),
       '-c:v', 'libx264',
       '-profile:v', 'main',
       '-level:v', '4.1',
       '-preset', RECODE_PRESET,
       '-crf', RECODE_CRF,
       '-threads', '0',
+      '-video_track_timescale', '90000',
       '-c:a', 'aac',
       '-b:a', '128k',
       '-ar', '44100',
