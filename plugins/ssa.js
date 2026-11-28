@@ -8,6 +8,7 @@
 //
 // Requiere: ffmpeg instalado y el paquete node-webpmux.
 import fs from 'fs'
+import os from 'os'
 import path from 'path'
 import Crypto from 'crypto'
 import { execFile } from 'child_process'
@@ -18,9 +19,6 @@ const execFileAsync = promisify(execFile)
 const MAX_DURATION = 60
 const SESSION_SECONDS = 60
 const MAX_STICKER_BYTES = 900 * 1024
-
-const tempFolder = path.join(process.cwd(), 'tmp')
-if (!fs.existsSync(tempFolder)) fs.mkdirSync(tempFolder, { recursive: true })
 
 // "chat:remitente" → { stickerBuffer, isAnimated, visualSeconds, expiresAt, processing, timer }
 const sessions = new Map()
@@ -37,6 +35,38 @@ async function getBaileys() {
     } catch {}
   }
   throw new Error('No se encontró la librería Baileys.')
+}
+
+// ================= Archivos temporales =================
+// Cada trabajo usa su propia carpeta en el tmp del sistema (NO en ./tmp del bot),
+// porque la limpieza automática de ./tmp borraba los archivos a mitad de la conversión.
+async function withWorkDir(fn) {
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'ssa-'))
+  try {
+    return await fn(dir)
+  } finally {
+    await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
+// ¿El error es porque un archivo desapareció?
+function isVanished(err) {
+  return err?.code === 'ENOENT' || /No such file or directory/i.test(String(err?.stderr || err?.message || ''))
+}
+
+// Si un archivo desaparece a mitad del trabajo, se repite todo con una carpeta nueva
+async function withRetry(fn, tries = 3) {
+  let lastError
+  for (let i = 0; i < tries; i++) {
+    try {
+      return await fn()
+    } catch (err) {
+      lastError = err
+      if (!isVanished(err) || i === tries - 1) throw err
+      console.warn(`[ssa] Un archivo temporal desapareció, reintentando (${i + 1}/${tries - 1})...`)
+    }
+  }
+  throw lastError
 }
 
 // ================= Helpers =================
@@ -114,27 +144,25 @@ function isWebpAnimated(buf) {
 const VF_BASE = 'scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000,setsar=1'
 
 async function imageToWebp(media) {
-  const tmpIn = path.join(tempFolder, randomFileName('jpg'))
-  const tmpOut = path.join(tempFolder, randomFileName('webp'))
-  try {
-    fs.writeFileSync(tmpIn, media)
+  return withRetry(() => withWorkDir(async (dir) => {
+    const tmpIn = path.join(dir, randomFileName('jpg'))
+    const tmpOut = path.join(dir, randomFileName('webp'))
+    await fs.promises.writeFile(tmpIn, media)
     await execFileAsync('ffmpeg', [
       '-y', '-i', tmpIn, '-vf', VF_BASE,
       '-c:v', 'libwebp', '-lossless', '0', '-q:v', '80',
       '-frames:v', '1', '-an', tmpOut
     ])
-    return fs.readFileSync(tmpOut)
-  } finally {
-    fs.rmSync(tmpIn, { force: true })
-    fs.rmSync(tmpOut, { force: true })
-  }
+    return await fs.promises.readFile(tmpOut)
+  }))
 }
 
 async function videoToWebp(media, seconds = MAX_DURATION) {
-  const tmpIn = path.join(tempFolder, randomFileName('mp4'))
-  const tmpOut = path.join(tempFolder, randomFileName('webp'))
-  try {
-    fs.writeFileSync(tmpIn, media)
+  return withRetry(() => withWorkDir(async (dir) => {
+    const tmpIn = path.join(dir, randomFileName('mp4'))
+    const tmpOut = path.join(dir, randomFileName('webp'))
+    await fs.promises.writeFile(tmpIn, media)
+
     // Lienzo siempre 512x512 (si no, WhatsApp lo muestra mal). Se prioriza la fluidez:
     // primero se baja la calidad y solo al final los fps.
     const perfiles = seconds <= 10
@@ -142,6 +170,7 @@ async function videoToWebp(media, seconds = MAX_DURATION) {
       : seconds <= 25
         ? [[15, 40], [15, 30], [12, 24], [12, 18], [10, 12], [8, 8]]
         : [[12, 30], [12, 22], [10, 16], [8, 10], [6, 6]]
+
     let out = null
     for (const [fps, q] of perfiles) {
       await execFileAsync('ffmpeg', [
@@ -149,16 +178,13 @@ async function videoToWebp(media, seconds = MAX_DURATION) {
         '-vf', `fps=${fps},${VF_BASE}`,
         '-c:v', 'libwebp', '-lossless', '0', '-compression_level', '4',
         '-q:v', String(q), '-loop', '0', '-preset', 'default',
-        '-an', '-vsync', '0', tmpOut
+        '-an', '-fps_mode', 'passthrough', tmpOut
       ], { maxBuffer: 1024 * 1024 * 20 })
-      out = fs.readFileSync(tmpOut)
+      out = await fs.promises.readFile(tmpOut)
       if (out.length <= MAX_STICKER_BYTES) break
     }
     return out
-  } finally {
-    fs.rmSync(tmpIn, { force: true })
-    fs.rmSync(tmpOut, { force: true })
-  }
+  }))
 }
 
 async function buildSticker(buffer, kind, seconds) {
@@ -169,17 +195,17 @@ async function buildSticker(buffer, kind, seconds) {
 }
 
 async function videoSeconds(buffer, fallback = 0) {
-  const tmpIn = path.join(tempFolder, randomFileName('mp4'))
   try {
-    fs.writeFileSync(tmpIn, buffer)
-    const r = await execFileAsync('ffmpeg', ['-hide_banner', '-i', tmpIn]).catch((e) => e)
-    const mt = String(r?.stderr || '').match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/)
-    const sec = mt ? Number(mt[1]) * 3600 + Number(mt[2]) * 60 + Number(mt[3]) : 0
-    return sec > 0 ? sec : fallback
+    return await withWorkDir(async (dir) => {
+      const tmpIn = path.join(dir, randomFileName('mp4'))
+      await fs.promises.writeFile(tmpIn, buffer)
+      const r = await execFileAsync('ffmpeg', ['-hide_banner', '-i', tmpIn]).catch((e) => e)
+      const mt = String(r?.stderr || '').match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/)
+      const sec = mt ? Number(mt[1]) * 3600 + Number(mt[2]) * 60 + Number(mt[3]) : 0
+      return sec > 0 ? sec : fallback
+    })
   } catch {
     return fallback
-  } finally {
-    fs.rmSync(tmpIn, { force: true })
   }
 }
 
@@ -193,10 +219,11 @@ function parseFfmpegDuration(stderr) {
 }
 
 async function toOggOpus(buffer, ext, maxSeconds) {
-  const tmpIn = path.join(tempFolder, randomFileName(ext))
-  const tmpOut = path.join(tempFolder, randomFileName('ogg'))
-  try {
-    fs.writeFileSync(tmpIn, buffer)
+  return withRetry(() => withWorkDir(async (dir) => {
+    const tmpIn = path.join(dir, randomFileName(ext))
+    const tmpOut = path.join(dir, randomFileName('ogg'))
+    await fs.promises.writeFile(tmpIn, buffer)
+
     let stderr = ''
     try {
       ({ stderr } = await execFileAsync('ffmpeg', [
@@ -207,16 +234,19 @@ async function toOggOpus(buffer, ext, maxSeconds) {
         '-application', 'audio', '-avoid_negative_ts', 'make_zero',
         '-f', 'ogg', tmpOut
       ], { maxBuffer: 1024 * 1024 * 20 }))
-    } catch {
-      throw new Error('NO_AUDIO')
+    } catch (err) {
+      // Solo se dice "sin audio" cuando ffmpeg realmente no encuentra una pista de audio
+      const info = String(err?.stderr || err?.message || '')
+      if (/matches no streams|does not contain any stream|Output file does not contain/i.test(info)) {
+        throw new Error('NO_AUDIO')
+      }
+      throw err
     }
-    const ogg = fs.readFileSync(tmpOut)
+
+    const ogg = await fs.promises.readFile(tmpOut)
     if (!ogg || ogg.length < 200) throw new Error('NO_AUDIO')
     return { ogg, realSeconds: parseFfmpegDuration(stderr) }
-  } finally {
-    fs.rmSync(tmpIn, { force: true })
-    fs.rmSync(tmpOut, { force: true })
-  }
+  }))
 }
 
 async function buildAudioMessage(conn, buffer, ext, fallbackSeconds = 0, maxSeconds = MAX_DURATION) {
