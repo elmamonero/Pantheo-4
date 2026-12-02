@@ -20,7 +20,7 @@ const APIS = [
         process.env.ORBITX_KEY ||
         'sk_cec1e9cf-74bb-408f-9845-f1c4cf36843e'
     },
-    body: youtubeUrl => ({ url: youtubeUrl, type: 'audio' }),
+    body: youtubeUrl => ({ url: youtubeUrl, type: 'audio', format: 'mp3' }),
     getAudioUrl: data => data?.result?.media || data?.result?.url || data?.url,
     getTitle: data => data?.result?.title || data?.title,
     getThumb: data =>
@@ -104,7 +104,6 @@ function cleanTitle(title) {
   const tag = `(?:${QUALITY_TAGS})`;
 
   return String(title || '')
-    // (1080p h264), [HD], {4K 60fps}, etc.
     .replace(
       new RegExp(
         `[\\(\\[\\{]\\s*${tag}(?:[\\s,/|·-]+${tag})*\\s*[\\)\\]\\}]`,
@@ -112,11 +111,8 @@ function cleanTitle(title) {
       ),
       ''
     )
-    // etiquetas sueltas
     .replace(new RegExp(`\\b${tag}\\b`, 'gi'), '')
-    // paréntesis o corchetes que hayan quedado vacíos
     .replace(/[\(\[\{]\s*[\)\]\}]/g, '')
-    // espacios dobles y separadores colgando al final
     .replace(/\s{2,}/g, ' ')
     .replace(/\s*[-–|·]\s*$/, '')
     .trim();
@@ -165,6 +161,16 @@ function getYouTubeUrl(value) {
   } catch {
     return null;
   }
+}
+
+function extractYouTubeId(value) {
+  const match = String(value || '').match(
+    /(?:v=|\/shorts\/|\/live\/|youtu\.be\/)([A-Za-z0-9_-]{11})/
+  );
+  if (match) return match[1];
+
+  const trimmed = String(value || '').trim();
+  return /^[A-Za-z0-9_-]{11}$/.test(trimmed) ? trimmed : null;
 }
 
 async function fetchWithTimeout(url, options, milliseconds) {
@@ -343,16 +349,27 @@ const handler = async (m, { conn, args }) => {
     let searchData = null;
 
     if (!url) {
-      const results = await yts(query);
+      const directId = extractYouTubeId(query);
+      if (directId) {
+        url = `https://www.youtube.com/watch?v=${directId}`;
+      }
+    }
 
-      searchData = results?.videos?.[0] || null;
-
-      if (!searchData?.url) {
-        await m.react('❌').catch(() => {});
-        return m.reply('No encontré resultados para esa búsqueda.');
+    if (!url) {
+      try {
+        const results = await yts(query);
+        searchData = results?.videos?.[0] || null;
+        url = searchData?.url || null;
+      } catch (searchErr) {
+        console.warn('[YT-PLAY] Falló yt-search:', searchErr.message);
       }
 
-      url = searchData.url;
+      if (!url) {
+        await m.react('❌').catch(() => {});
+        return m.reply(
+          'No pude buscar el tema en YouTube (intenta enviar el enlace directo o iniciar Node con `--max-http-header-size=131072`).'
+        );
+      }
     }
 
     tempDir = await fs.promises.mkdtemp(
