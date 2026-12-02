@@ -184,6 +184,54 @@ async function fetchWithTimeout(url, options, milliseconds) {
   }
 }
 
+// Busca por texto: primero yt-search y, si falla, directo en YouTube.
+async function searchYouTube(query) {
+  // 1) yt-search
+  try {
+    const results = await yts(query);
+    const video = results?.videos?.[0];
+
+    if (video?.url) {
+      return { url: video.url, data: video };
+    }
+  } catch (error) {
+    console.warn('[YT-PLAY] Falló yt-search:', error.message);
+  }
+
+  // 2) Respaldo: página de resultados de YouTube (solo videos)
+  try {
+    const response = await fetchWithTimeout(
+      `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&sp=EgIQAQ%253D%253D`,
+      {
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+          'Accept-Language': 'es-ES,es;q=0.9,en;q=0.8'
+        }
+      },
+      15000
+    );
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}.`);
+    }
+
+    const html = await response.text();
+    const match = html.match(/"videoId":"([A-Za-z0-9_-]{11})"/);
+
+    if (match) {
+      return {
+        url: `https://www.youtube.com/watch?v=${match[1]}`,
+        data: null
+      };
+    }
+  } catch (error) {
+    console.warn('[YT-PLAY] Falló la búsqueda de respaldo:', error.message);
+  }
+
+  return null;
+}
+
 async function convertAudioToMp3(inputPath, outputPath) {
   await execFileAsync(
     'ffmpeg',
@@ -345,6 +393,7 @@ const handler = async (m, { conn, args }) => {
   try {
     await m.react('🎧').catch(() => {});
 
+    // Acepta enlace, ID de 11 caracteres o texto
     let url = getYouTubeUrl(query);
     let searchData = null;
 
@@ -356,20 +405,17 @@ const handler = async (m, { conn, args }) => {
     }
 
     if (!url) {
-      try {
-        const results = await yts(query);
-        searchData = results?.videos?.[0] || null;
-        url = searchData?.url || null;
-      } catch (searchErr) {
-        console.warn('[YT-PLAY] Falló yt-search:', searchErr.message);
-      }
+      const found = await searchYouTube(query);
 
-      if (!url) {
+      if (!found) {
         await m.react('❌').catch(() => {});
         return m.reply(
-          'No pude buscar el tema en YouTube (intenta enviar el enlace directo o iniciar Node con `--max-http-header-size=131072`).'
+          'No encontré resultados en YouTube para esa búsqueda. Prueba con otro nombre o envía el enlace directo.'
         );
       }
+
+      url = found.url;
+      searchData = found.data;
     }
 
     tempDir = await fs.promises.mkdtemp(
