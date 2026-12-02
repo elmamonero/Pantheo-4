@@ -20,7 +20,7 @@ const APIS = [
         process.env.ORBITX_KEY ||
         'sk_cec1e9cf-74bb-408f-9845-f1c4cf36843e'
     },
-    body: youtubeUrl => ({ url: youtubeUrl, type: 'audio', format: 'mp3' }),
+    body: youtubeUrl => ({ url: youtubeUrl, type: 'audio' }),
     getAudioUrl: data => data?.result?.media || data?.result?.url || data?.url,
     getTitle: data => data?.result?.title || data?.title,
     getThumb: data =>
