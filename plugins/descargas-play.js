@@ -13,6 +13,13 @@ const MAX_SIZE_BYTES = MAX_SIZE_MB * 1024 * 1024;
 const RESOLVE_TIMEOUT = 12000;
 const DOWNLOAD_TIMEOUT = 15000;
 
+// Si la descarga actual no termina en este tiempo, se inicia otra desde el siguiente enlace
+const HEDGE_DELAY_MS = 2500;
+const MAX_PARALLEL_DOWNLOADS = 3;
+
+// Espera máxima a que salga la ficha antes de enviar el audio
+const CAPTION_MAX_WAIT_MS = 1500;
+
 // acceptsQuery: la API puede recibir texto directamente (arranca sin esperar la búsqueda)
 const APIS = [
   {
@@ -184,12 +191,28 @@ function extractYouTubeId(value) {
   return /^[A-Za-z0-9_-]{11}$/.test(trimmed) ? trimmed : null;
 }
 
-async function fetchWithTimeout(url, options, milliseconds) {
+const sleep = milliseconds =>
+  new Promise(resolve => setTimeout(resolve, milliseconds));
+
+// Timeout para la respuesta + señal externa para poder cancelar descargas perdedoras
+async function fetchWithTimeout(url, options = {}, milliseconds) {
+  const { signal, ...rest } = options;
   const controller = new AbortController();
+
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort();
+    } else {
+      signal.addEventListener('abort', () => controller.abort(), {
+        once: true
+      });
+    }
+  }
+
   const timeout = setTimeout(() => controller.abort(), milliseconds);
 
   try {
-    return await fetch(url, { ...options, signal: controller.signal });
+    return await fetch(url, { ...rest, signal: controller.signal });
   } finally {
     clearTimeout(timeout);
   }
@@ -294,6 +317,7 @@ async function convertAudioToMp3(inputPath, outputPath) {
 
 // Fase 1: obtener solo el enlace de descarga (respuesta JSON, muy rápida)
 async function resolveApi(api, input) {
+  const startedAt = Date.now();
   const isPost = api.method === 'POST';
 
   const key = api.params
@@ -335,9 +359,13 @@ async function resolveApi(api, input) {
     throw new Error('No devolvió enlace de descarga.');
   }
 
+  const resolveMs = Date.now() - startedAt;
+  console.log(`[YT-PLAY] ${api.name} dio su enlace en ${resolveMs}ms.`);
+
   return {
     api,
     audioUrl,
+    resolveMs,
     title: api.getTitle(data),
     thumbnail: api.getThumb(data),
     duration: formatDuration(api.getDuration(data)),
@@ -347,13 +375,15 @@ async function resolveApi(api, input) {
 }
 
 // Fase 2: descargar el audio y solo convertir si hace falta
-async function downloadResolved(resolved, index, tempDir) {
+async function downloadResolved(resolved, index, tempDir, signal) {
+  const startedAt = Date.now();
   const inputPath = path.join(tempDir, `orig-${index}.bin`);
   const outputPath = path.join(tempDir, `audio-${index}.mp3`);
 
   const audioResponse = await fetchWithTimeout(
     resolved.audioUrl,
     {
+      signal,
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
         Accept: '*/*',
@@ -396,27 +426,50 @@ async function downloadResolved(resolved, index, tempDir) {
     throw new Error('Descarga vacía.');
   }
 
+  const downloadMs = Date.now() - startedAt;
   const format = await sniffFormat(inputPath);
 
   // Si ya es MP3 o M4A, se envía tal cual (sin ffmpeg)
   if (format === 'mp3') {
-    return { ...resolved, filePath: inputPath, mimetype: 'audio/mpeg', ext: 'mp3' };
+    return {
+      ...resolved,
+      downloadMs,
+      converted: false,
+      filePath: inputPath,
+      mimetype: 'audio/mpeg',
+      ext: 'mp3'
+    };
   }
 
   if (format === 'm4a') {
-    return { ...resolved, filePath: inputPath, mimetype: 'audio/mp4', ext: 'm4a' };
+    return {
+      ...resolved,
+      downloadMs,
+      converted: false,
+      filePath: inputPath,
+      mimetype: 'audio/mp4',
+      ext: 'm4a'
+    };
   }
 
   await convertAudioToMp3(inputPath, outputPath);
 
-  return { ...resolved, filePath: outputPath, mimetype: 'audio/mpeg', ext: 'mp3' };
+  return {
+    ...resolved,
+    downloadMs,
+    converted: true,
+    filePath: outputPath,
+    mimetype: 'audio/mpeg',
+    ext: 'mp3'
+  };
 }
 
 /*
- * Todas las APIs consultan su enlace al mismo tiempo (rápido).
- * Se descarga solo del primer enlace que responda; si esa descarga falla,
- * se pasa al siguiente enlace ya resuelto. Así no se gasta ancho de banda
- * descargando el mismo audio cinco veces.
+ * 1) Todas las APIs consultan su enlace al mismo tiempo (rápido).
+ * 2) Se empieza a descargar del primer enlace que responda.
+ * 3) Si esa descarga no termina en HEDGE_DELAY_MS, se lanza otra desde el
+ *    siguiente enlace ya resuelto (hasta MAX_PARALLEL_DOWNLOADS a la vez).
+ * 4) La primera descarga que termine gana y las demás se cancelan.
  *
  * Con texto, las APIs que aceptan búsqueda arrancan de inmediato,
  * sin esperar a que termine la búsqueda en YouTube.
@@ -426,46 +479,78 @@ function getAudioFromApis({ url, text, urlPromise, tempDir, onFirstResolved }) {
 
   return new Promise((resolve, reject) => {
     const queue = [];
+    const active = new Map();
     let remaining = APIS.length;
-    let busy = false;
     let finished = false;
     let notified = false;
+    let hedgeTimer = null;
 
-    const pump = async () => {
-      if (busy || finished) return;
+    const stopAll = () => {
+      clearInterval(hedgeTimer);
+      hedgeTimer = null;
 
-      const next = queue.shift();
-
-      if (!next) {
-        if (remaining === 0) {
-          finished = true;
-          reject(
-            new Error('Ninguna fuente pudo completar la descarga a tiempo.')
-          );
-        }
-        return;
+      for (const controller of active.values()) {
+        controller.abort();
       }
 
-      busy = true;
+      active.clear();
+    };
 
-      try {
-        const result = await downloadResolved(
-          next.resolved,
-          next.index,
-          tempDir
-        );
-
+    const checkDead = () => {
+      if (
+        !finished &&
+        remaining === 0 &&
+        queue.length === 0 &&
+        active.size === 0
+      ) {
         finished = true;
-        console.log(`[YT-PLAY] ¡Ganó ${result.api.name}!`);
-        resolve(result);
-      } catch (error) {
-        console.warn(
-          `[YT-PLAY] ${next.resolved.api.name} falló al descargar:`,
-          error.message
+        stopAll();
+        reject(
+          new Error('Ninguna fuente pudo completar la descarga a tiempo.')
         );
-      } finally {
-        busy = false;
-        if (!finished) pump();
+      }
+    };
+
+    const launch = () => {
+      if (finished || active.size >= MAX_PARALLEL_DOWNLOADS) return;
+
+      const next = queue.shift();
+      if (!next) return;
+
+      const controller = new AbortController();
+      active.set(next.index, controller);
+
+      downloadResolved(next.resolved, next.index, tempDir, controller.signal)
+        .then(result => {
+          if (finished) return;
+
+          finished = true;
+          stopAll();
+
+          console.log(
+            `[YT-PLAY] 🏆 API más rápida en entregar el audio: ${result.api.name} ` +
+              `(enlace ${result.resolveMs}ms + descarga ${result.downloadMs}ms` +
+              `${result.converted ? ' + conversión' : ', sin conversión'})`
+          );
+
+          resolve(result);
+        })
+        .catch(error => {
+          active.delete(next.index);
+
+          if (finished) return;
+
+          console.warn(
+            `[YT-PLAY] ${next.resolved.api.name} falló al descargar:`,
+            error.message
+          );
+
+          launch();
+          checkDead();
+        });
+
+      if (!hedgeTimer) {
+        hedgeTimer = setInterval(launch, HEDGE_DELAY_MS);
       }
     };
 
@@ -496,13 +581,16 @@ function getAudioFromApis({ url, text, urlPromise, tempDir, onFirstResolved }) {
           }
 
           queue.push({ resolved, index });
+
+          // Si no hay descargas en curso, arranca ya; si hay, entra como respaldo
+          if (active.size === 0) launch();
         })
         .catch(error => {
           console.warn(`[YT-PLAY] ${api.name} falló al consultar:`, error.message);
         })
         .finally(() => {
           remaining--;
-          pump();
+          checkDead();
         });
     });
   });
@@ -517,6 +605,7 @@ const handler = async (m, { conn, args }) => {
     );
   }
 
+  const startedAt = Date.now();
   let tempDir;
 
   try {
@@ -542,6 +631,7 @@ const handler = async (m, { conn, args }) => {
     );
 
     let captionSent = null;
+    let sentTitle = null;
     let finalUrl = url;
 
     const sendCaption = async resolved => {
@@ -553,6 +643,8 @@ const handler = async (m, { conn, args }) => {
 
       const title =
         cleanTitle(resolved.title || searchData?.title) || 'Audio';
+
+      sentTitle = title;
 
       const thumbnail =
         resolved.thumbnail || searchData?.thumbnail || searchData?.image;
@@ -581,8 +673,6 @@ const handler = async (m, { conn, args }) => {
       } else {
         await m.reply(caption);
       }
-
-      return title;
     };
 
     // La ficha se envía apenas hay datos, mientras el audio aún se descarga
@@ -596,10 +686,12 @@ const handler = async (m, { conn, args }) => {
       }
     });
 
-    const title =
-      (captionSent ? await captionSent : null) ||
-      cleanTitle(result.title) ||
-      'Audio';
+    // El audio no espera a que termine de subirse la miniatura (máx. 1.5 s)
+    if (captionSent) {
+      await Promise.race([captionSent, sleep(CAPTION_MAX_WAIT_MS)]);
+    }
+
+    const title = cleanTitle(result.title) || sentTitle || 'Audio';
 
     const safeTitle = String(title)
       .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
@@ -615,6 +707,10 @@ const handler = async (m, { conn, args }) => {
         ptt: false
       },
       { quoted: m }
+    );
+
+    console.log(
+      `[YT-PLAY] ✅ Audio enviado por ${result.api.name} en ${Date.now() - startedAt}ms en total.`
     );
 
     await m.react('✅').catch(() => {});
