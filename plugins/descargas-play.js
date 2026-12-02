@@ -14,30 +14,18 @@ const APIS = [
   {
     name: 'OrbitX',
     method: 'POST',
-    url: 'https://api.orbitxspace.com/youtube-mp3',
+    url: 'https://api.orbitxspace.com/youtube',
     headers: {
       apikey:
         process.env.ORBITX_KEY ||
         'sk_cec1e9cf-74bb-408f-9845-f1c4cf36843e'
     },
-    body: youtubeUrl => ({ url: youtubeUrl, format: 'mp3' }),
-    getAudioUrl: data => data?.result?.media,
-    getTitle: data => data?.result?.title,
-    getThumb: data => data?.result?.cover,
-    getDuration: data => data?.result?.duration
-  },
-  {
-    name: 'Russellxz',
-    method: 'POST',
-    url: 'https://api.orbitxspace.com/youtube-mp3',
-    headers: {
-      apikey: process.env.RUSSELLXZ_KEY || 'Russellxz'
-    },
-    body: youtubeUrl => ({ url: youtubeUrl, format: 'mp3' }),
-    getAudioUrl: data => data?.result?.media,
-    getTitle: data => data?.result?.title,
-    getThumb: data => data?.result?.cover,
-    getDuration: data => data?.result?.duration
+    body: youtubeUrl => ({ url: youtubeUrl, type: 'audio' }),
+    getAudioUrl: data => data?.result?.media || data?.result?.url || data?.url,
+    getTitle: data => data?.result?.title || data?.title,
+    getThumb: data =>
+      data?.result?.cover || data?.result?.thumbnail || data?.thumbnail,
+    getDuration: data => data?.result?.duration || data?.duration
   },
   {
     name: 'Delirius-Download',
@@ -190,7 +178,7 @@ async function fetchWithTimeout(url, options, milliseconds) {
   }
 }
 
-async function convertAudio(inputPath, outputPath) {
+async function convertAudioToMp3(inputPath, outputPath) {
   await execFileAsync(
     'ffmpeg',
     [
@@ -201,10 +189,10 @@ async function convertAudio(inputPath, outputPath) {
       '-i', inputPath,
       '-map', '0:a:0',
       '-vn',
-      '-c:a', 'libopus',
-      '-b:a', '128k',
-      '-ac', '1',
-      '-avoid_negative_ts', 'make_zero',
+      '-c:a', 'libmp3lame',
+      '-b:a', '192k',
+      '-ar', '44100',
+      '-ac', '2',
       outputPath
     ],
     { timeout: 180_000, maxBuffer: 1024 * 1024 }
@@ -213,13 +201,13 @@ async function convertAudio(inputPath, outputPath) {
   const stats = await fs.promises.stat(outputPath);
 
   if (stats.size === 0) {
-    throw new Error('El audio convertido está vacío.');
+    throw new Error('El MP3 convertido está vacío.');
   }
 }
 
 async function downloadSingleApi(api, index, youtubeUrl, tempDir) {
   const inputPath = path.join(tempDir, `orig-${index}.bin`);
-  const outputPath = path.join(tempDir, `audio-${index}.ogg`);
+  const outputPath = path.join(tempDir, `audio-${index}.mp3`);
 
   const isPost = api.method === 'POST';
 
@@ -231,7 +219,6 @@ async function downloadSingleApi(api, index, youtubeUrl, tempDir) {
     ? api.url
     : `${api.url}${encodeURIComponent(youtubeUrl)}${key}`;
 
-  // 20 segundos para recibir respuesta de la API
   const response = await fetchWithTimeout(
     endpoint,
     {
@@ -252,13 +239,17 @@ async function downloadSingleApi(api, index, youtubeUrl, tempDir) {
   }
 
   const data = await response.json();
+
+  if (data && data.status === false) {
+    throw new Error(data.message || 'La API devolvió status false.');
+  }
+
   const audioUrl = api.getAudioUrl(data);
 
   if (!audioUrl) {
     throw new Error('No devolvió enlace de descarga.');
   }
 
-  // 20 segundos para descargar el archivo de audio desde el CDN
   const audioResponse = await fetchWithTimeout(
     audioUrl,
     {
@@ -304,7 +295,7 @@ async function downloadSingleApi(api, index, youtubeUrl, tempDir) {
     throw new Error('Descarga vacía.');
   }
 
-  await convertAudio(inputPath, outputPath);
+  await convertAudioToMp3(inputPath, outputPath);
 
   return {
     apiName: api.name,
@@ -329,8 +320,8 @@ async function getAudioFromApis(youtubeUrl, tempDir) {
     const result = await Promise.any(promises);
     console.log(`[YT-PLAY] ¡Ganó la carrera ${result.apiName}!`);
     return result;
-  } catch (aggregateError) {
-    throw new Error('Ninguna fuente pudo completar la descarga y conversión a tiempo.');
+  } catch {
+    throw new Error('Ninguna fuente pudo completar la descarga y conversión a MP3 a tiempo.');
   }
 }
 
@@ -365,7 +356,7 @@ const handler = async (m, { conn, args }) => {
     }
 
     tempDir = await fs.promises.mkdtemp(
-      path.join(os.tmpdir(), 'play-')
+      path.join(os.tmpdir(), 'play-mp3-')
     );
 
     const result = await getAudioFromApis(url, tempDir);
@@ -384,12 +375,12 @@ const handler = async (m, { conn, args }) => {
     const channel = searchData?.author?.name || 'Canal de YouTube';
 
     const caption =
-      `───「 *𝖸𝗈𝗎𝖳𝗎𝖻𝖾 𝖬𝗎𝗌𝗂𝖼* 」───\n\n` +
+      `───「 *𝖸𝗈𝗎𝖳𝗎𝖻𝖾 𝖬𝗎𝗌𝗂𝖼 (MP3)* 」───\n\n` +
       `◈ *${title}*\n\n` +
       `↳ ✨ *𝖣𝗎𝗋𝖺𝖼𝗂𝗈́𝗇:* ${duration}\n` +
       `↳ 👤 *𝖢𝖺𝗇𝖺𝗅:* ${channel}\n` +
       `↳ 🔗 *𝖤𝗇𝗅𝖺𝖼𝖾:* ${url}\n\n` +
-      `⚡ 𝖯𝖺𝗇𝗍𝗁𝖾𝗈𝗇 𝖡ot`;
+      `⚡ 𝖯𝖺𝗇𝗍𝗁𝖾𝗈𝗇 𝖡𝗈𝗍`;
 
     if (thumbnail) {
       await conn.sendMessage(
@@ -410,8 +401,8 @@ const handler = async (m, { conn, args }) => {
       m.chat,
       {
         audio: { url: result.filePath },
-        mimetype: 'audio/ogg; codecs=opus',
-        fileName: `${safeTitle}.ogg`,
+        mimetype: 'audio/mpeg',
+        fileName: `${safeTitle}.mp3`,
         ptt: false
       },
       { quoted: m }
@@ -421,7 +412,7 @@ const handler = async (m, { conn, args }) => {
   } catch (error) {
     console.error('[YT-PLAY] Error:', error);
     await m.react('❌').catch(() => {});
-    await m.reply(`⚠️ Aviso: ${error.message || 'Falló el audio.'}`);
+    await m.reply(`⚠️ Aviso: ${error.message || 'Falló la descarga del MP3.'}`);
   } finally {
     if (tempDir) {
       await fs.promises.rm(tempDir, {
