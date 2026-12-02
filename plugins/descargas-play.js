@@ -84,7 +84,12 @@ const APIS = [
     getTitle: data => data?.result?.title || data?.title,
     getThumb: data =>
       data?.result?.thumbnail || data?.result?.thumb || data?.thumbnail,
-    getDuration: data => data?.result?.duration || data?.duration
+    getDuration: data =>
+      data?.result?.duration_timestamp ||
+      data?.result?.duration ||
+      data?.duration,
+    getAuthor: data => data?.result?.author,
+    getVideoUrl: data => data?.result?.url
   }
 ];
 
@@ -335,7 +340,9 @@ async function resolveApi(api, input) {
     audioUrl,
     title: api.getTitle(data),
     thumbnail: api.getThumb(data),
-    duration: formatDuration(api.getDuration(data))
+    duration: formatDuration(api.getDuration(data)),
+    author: api.getAuthor?.(data),
+    videoUrl: api.getVideoUrl?.(data)
   };
 }
 
@@ -538,9 +545,11 @@ const handler = async (m, { conn, args }) => {
     let finalUrl = url;
 
     const sendCaption = async resolved => {
-      const found = await urlPromise;
+      // Si la API ya trajo autor y enlace, no se espera a la búsqueda
+      const found =
+        resolved.videoUrl && resolved.author ? null : await urlPromise;
       const searchData = found?.data || null;
-      finalUrl = found?.url || url || '';
+      finalUrl = found?.url || resolved.videoUrl || url || '';
 
       const title =
         cleanTitle(resolved.title || searchData?.title) || 'Audio';
@@ -552,7 +561,8 @@ const handler = async (m, { conn, args }) => {
         ? resolved.duration
         : searchData?.timestamp || '00:00';
 
-      const channel = searchData?.author?.name || 'Canal de YouTube';
+      const channel =
+        searchData?.author?.name || resolved.author || 'Canal de YouTube';
 
       const caption =
         `───「 *𝖸𝗈𝗎𝖳𝗎𝖻𝖾 𝖬𝗎𝗌𝗂𝖼 (MP3)* 」───\n\n` +
