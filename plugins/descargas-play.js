@@ -190,6 +190,7 @@ async function fetchWithTimeout(url, options, milliseconds) {
   }
 }
 
+// Convierte a MP3 (compatible con iPhone y Android)
 async function convertAudio(inputPath, outputPath) {
   await execFileAsync(
     'ffmpeg',
@@ -201,10 +202,10 @@ async function convertAudio(inputPath, outputPath) {
       '-i', inputPath,
       '-map', '0:a:0',
       '-vn',
-      '-c:a', 'libopus',
+      '-c:a', 'libmp3lame',
       '-b:a', '128k',
-      '-ac', '1',
-      '-avoid_negative_ts', 'make_zero',
+      '-ar', '44100',
+      '-ac', '2',
       outputPath
     ],
     { timeout: 180_000, maxBuffer: 1024 * 1024 }
@@ -219,7 +220,7 @@ async function convertAudio(inputPath, outputPath) {
 
 async function downloadSingleApi(api, index, youtubeUrl, tempDir) {
   const inputPath = path.join(tempDir, `orig-${index}.bin`);
-  const outputPath = path.join(tempDir, `audio-${index}.ogg`);
+  const outputPath = path.join(tempDir, `audio-${index}.mp3`);
 
   const isPost = api.method === 'POST';
 
@@ -410,8 +411,8 @@ const handler = async (m, { conn, args }) => {
       m.chat,
       {
         audio: { url: result.filePath },
-        mimetype: 'audio/ogg; codecs=opus',
-        fileName: `${safeTitle}.ogg`,
+        mimetype: 'audio/mpeg',
+        fileName: `${safeTitle}.mp3`,
         ptt: false
       },
       { quoted: m }
