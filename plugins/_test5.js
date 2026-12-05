@@ -9,12 +9,10 @@ const execFileAsync = promisify(execFile);
 
 const APIKEY = 'Egoista-Stellar';
 const BASE = 'https://api.stellarwa.xyz';
+const ENDPOINT = '/dl/ytmp3';
 
 const MAX_SIZE_MB = 250;
 const MAX_SIZE_BYTES = MAX_SIZE_MB * 1024 * 1024;
-
-// Endpoints de Stellar (se prueban en orden hasta que uno funcione)
-const ENDPOINTS = ['/dl/ytmp3v2', '/dl/ytmp3'];
 
 // Etiquetas técnicas que no queremos ver en el título
 const QUALITY_TAGS = [
@@ -122,7 +120,17 @@ async function fetchWithTimeout(url, options, milliseconds) {
   }
 }
 
-// Detecta si un buffer es un archivo de audio/video por sus primeros bytes
+// ¿El buffer es un MP3 válido? (ID3 o frame MPEG)
+function isMp3Buffer(buf) {
+  if (!buf || buf.length < 4) return false;
+
+  return (
+    buf.toString('latin1', 0, 3) === 'ID3' ||
+    (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)
+  );
+}
+
+// ¿El buffer es un archivo de audio/video conocido?
 function isMediaBuffer(buf) {
   if (!buf || buf.length < 12) return false;
 
@@ -130,8 +138,7 @@ function isMediaBuffer(buf) {
   const mid4 = buf.toString('latin1', 4, 8);
 
   return (
-    head4.startsWith('ID3') ||
-    (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0) || // MP3 frame
+    isMp3Buffer(buf) ||
     mid4 === 'ftyp' || // MP4 / M4A
     head4 === 'OggS' ||
     head4 === 'RIFF' ||
@@ -140,7 +147,7 @@ function isMediaBuffer(buf) {
   );
 }
 
-// Saca el enlace de descarga sin importar cómo lo devuelva Stellar
+// Saca el enlace de descarga si la API devuelve JSON
 function extractAudioUrl(json) {
   const data = json?.result || json?.data || json;
 
@@ -193,104 +200,89 @@ async function convertAudio(inputPath, outputPath) {
   }
 }
 
-// Pide a Stellar el audio. Devuelve { audioUrl, ... } o { buffer, ... }
+// Pide a Stellar el audio. Devuelve { buffer } o { audioUrl }
 async function getStellarData(youtubeUrl, debug) {
-  let lastError = new Error('Stellar no respondió.');
+  const query = new URLSearchParams({
+    url: youtubeUrl,
+    key: APIKEY
+  }).toString();
 
-  for (const endpoint of ENDPOINTS) {
-    try {
-      const query = new URLSearchParams({
-        url: youtubeUrl,
-        key: APIKEY
-      }).toString();
-
-      const response = await fetchWithTimeout(
-        `${BASE}${endpoint}?${query}`,
-        {
-          method: 'GET',
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-            Accept: '*/*'
-          }
-        },
-        90000
-      );
-
-      const contentType = response.headers.get('content-type') || 'desconocido';
-      const encoding = response.headers.get('content-encoding') || 'ninguno';
-
-      addDebug(
-        debug,
-        `${endpoint} → HTTP ${response.status} | tipo: ${contentType} | encoding: ${encoding}`
-      );
-
-      const buffer = Buffer.from(await response.arrayBuffer());
-
-      if (!response.ok) {
-        const preview = buffer.toString('utf8', 0, 200).replace(/\s+/g, ' ');
-        throw new Error(`HTTP ${response.status}. ${preview}`);
+  const response = await fetchWithTimeout(
+    `${BASE}${ENDPOINT}?${query}`,
+    {
+      method: 'GET',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+        Accept: '*/*'
       }
+    },
+    90000
+  );
 
-      if (buffer.length === 0) {
-        throw new Error('Respuesta vacía.');
-      }
+  const contentType = response.headers.get('content-type') || 'desconocido';
 
-      const firstChar = buffer.toString('utf8', 0, 20).trim()[0];
-      const looksJson = firstChar === '{' || firstChar === '[';
+  addDebug(
+    debug,
+    `${ENDPOINT} -> HTTP ${response.status} | tipo: ${contentType}`
+  );
 
-      // Caso 1: la API devolvió JSON
-      if (looksJson) {
-        let json;
+  const buffer = Buffer.from(await response.arrayBuffer());
 
-        try {
-          json = JSON.parse(buffer.toString('utf8'));
-        } catch {
-          throw new Error('JSON inválido en la respuesta.');
-        }
-
-        addDebug(debug, `${endpoint} JSON: ${JSON.stringify(json).slice(0, 300)}`);
-
-        const info = extractAudioUrl(json);
-
-        if (!info.audioUrl) {
-          throw new Error(json?.message || 'No devolvió enlace de descarga.');
-        }
-
-        return info;
-      }
-
-      // Caso 2: la API devolvió el archivo de audio directo
-      if (
-        isMediaBuffer(buffer) ||
-        /audio|video|octet-stream/i.test(contentType)
-      ) {
-        if (buffer.length > MAX_SIZE_BYTES) {
-          throw new Error(`Supera ${MAX_SIZE_MB} MB.`);
-        }
-
-        addDebug(
-          debug,
-          `${endpoint} devolvió audio directo (${(buffer.length / 1024 / 1024).toFixed(2)} MB)`
-        );
-
-        return { buffer, title: null, thumbnail: null, duration: null };
-      }
-
-      // Caso 3: algo que no entendemos
-      const hex = buffer.subarray(0, 16).toString('hex');
-      throw new Error(
-        `Respuesta desconocida (${buffer.length} bytes, hex inicial: ${hex}).`
-      );
-    } catch (error) {
-      addDebug(debug, `${endpoint} falló: ${error.message}`);
-      lastError = error;
-    }
+  if (!response.ok) {
+    const preview = buffer.toString('utf8', 0, 200).replace(/\s+/g, ' ');
+    throw new Error(`HTTP ${response.status}. ${preview}`);
   }
 
-  throw lastError;
+  if (buffer.length === 0) {
+    throw new Error('Respuesta vacía.');
+  }
+
+  const firstChar = buffer.toString('utf8', 0, 20).trim()[0];
+  const looksJson = firstChar === '{' || firstChar === '[';
+
+  // Caso 1: la API devolvió JSON con un enlace
+  if (looksJson) {
+    let json;
+
+    try {
+      json = JSON.parse(buffer.toString('utf8'));
+    } catch {
+      throw new Error('JSON inválido en la respuesta.');
+    }
+
+    addDebug(debug, `JSON: ${JSON.stringify(json).slice(0, 300)}`);
+
+    const info = extractAudioUrl(json);
+
+    if (!info.audioUrl) {
+      throw new Error(json?.message || 'No devolvió enlace de descarga.');
+    }
+
+    return info;
+  }
+
+  // Caso 2: la API devolvió el audio directo
+  if (isMediaBuffer(buffer) || /audio|video|octet-stream/i.test(contentType)) {
+    if (buffer.length > MAX_SIZE_BYTES) {
+      throw new Error(`Supera ${MAX_SIZE_MB} MB.`);
+    }
+
+    addDebug(
+      debug,
+      `Audio directo (${(buffer.length / 1024 / 1024).toFixed(2)} MB)`
+    );
+
+    return { buffer };
+  }
+
+  // Caso 3: respuesta desconocida
+  const hex = buffer.subarray(0, 16).toString('hex');
+  throw new Error(
+    `Respuesta desconocida (${buffer.length} bytes, hex inicial: ${hex}).`
+  );
 }
 
-// Obtiene el audio y lo convierte a MP3
+// Obtiene el audio y lo deja listo como MP3
 async function downloadAudio(youtubeUrl, tempDir, debug) {
   const info = await getStellarData(youtubeUrl, debug);
 
@@ -298,10 +290,8 @@ async function downloadAudio(youtubeUrl, tempDir, debug) {
   const outputPath = path.join(tempDir, 'audio.mp3');
 
   if (info.buffer) {
-    // La API ya entregó el archivo
     await fs.promises.writeFile(inputPath, info.buffer);
   } else {
-    // La API entregó un enlace: hay que descargarlo
     const audioResponse = await fetchWithTimeout(
       info.audioUrl,
       {
@@ -313,7 +303,7 @@ async function downloadAudio(youtubeUrl, tempDir, debug) {
       90000
     );
 
-    addDebug(debug, `Descarga del enlace → HTTP ${audioResponse.status}`);
+    addDebug(debug, `Descarga del enlace -> HTTP ${audioResponse.status}`);
 
     if (!audioResponse.ok) {
       throw new Error(`Descarga HTTP ${audioResponse.status}.`);
@@ -347,7 +337,27 @@ async function downloadAudio(youtubeUrl, tempDir, debug) {
     }
   }
 
-  // Si ffmpeg falla, se envía el archivo original como respaldo
+  // Si ya es MP3, no hace falta convertir (ahorra tiempo)
+  const head = Buffer.alloc(12);
+  const fd = await fs.promises.open(inputPath, 'r');
+
+  try {
+    await fd.read(head, 0, 12, 0);
+  } finally {
+    await fd.close();
+  }
+
+  if (isMp3Buffer(head)) {
+    addDebug(debug, 'Ya es MP3, se omite la conversión.');
+    return {
+      filePath: inputPath,
+      title: info.title,
+      thumbnail: info.thumbnail,
+      duration: formatDuration(info.duration)
+    };
+  }
+
+  // Si no es MP3 se convierte; si ffmpeg falla, se envía el original
   let finalPath = outputPath;
 
   try {
@@ -394,32 +404,27 @@ const handler = async (m, { conn, args }) => {
       }
 
       url = searchData.url;
+    } else {
+      // Si pasó un enlace, buscamos los datos del video para la tarjeta
+      const id = getVideoId(url);
+
+      if (id) {
+        searchData = await yts({ videoId: id }).catch(() => null);
+      }
     }
 
     addDebug(debug, `Video: ${url}`);
 
-    tempDir = await fs.promises.mkdtemp(
-      path.join(os.tmpdir(), 'testplay-')
-    );
-
-    const result = await downloadAudio(url, tempDir, debug);
-
-    const title =
-      cleanTitle(result.title || searchData?.title) || 'Audio';
-
     const videoId = getVideoId(url);
+
+    const title = cleanTitle(searchData?.title) || 'Audio';
 
     const thumbnail =
       searchData?.thumbnail ||
       searchData?.image ||
-      result.thumbnail ||
       (videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : null);
 
-    const duration =
-      result.duration !== '00:00'
-        ? result.duration
-        : searchData?.timestamp || '00:00';
-
+    const duration = searchData?.timestamp || '00:00';
     const channel = searchData?.author?.name || 'Canal de YouTube';
 
     const caption =
@@ -430,17 +435,25 @@ const handler = async (m, { conn, args }) => {
       `↳ 🔗 *𝖤𝗇𝗅𝖺𝖼𝖾:* ${url}\n\n` +
       `⚡ 𝖯𝖺𝗇𝗍𝗁𝖾𝗈𝗇 𝖡𝗈𝗍`;
 
-    if (thumbnail) {
-      await conn
-        .sendMessage(
-          m.chat,
-          { image: { url: thumbnail }, caption },
-          { quoted: m }
-        )
-        .catch(() => m.reply(caption));
-    } else {
-      await m.reply(caption);
-    }
+    // Enviamos la tarjeta ya, mientras se descarga el audio
+    const cardPromise = thumbnail
+      ? conn
+          .sendMessage(
+            m.chat,
+            { image: { url: thumbnail }, caption },
+            { quoted: m }
+          )
+          .catch(() => m.reply(caption))
+      : m.reply(caption);
+
+    tempDir = await fs.promises.mkdtemp(
+      path.join(os.tmpdir(), 'testplay-')
+    );
+
+    const [result] = await Promise.all([
+      downloadAudio(url, tempDir, debug),
+      cardPromise
+    ]);
 
     const safeTitle =
       String(title)
