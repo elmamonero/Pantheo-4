@@ -1,10 +1,20 @@
-// plugins/ssa.js — Sticker con audio (estático o animado)
+// plugins/ssa.js — Sticker con audio (estático o animado) · Pantheon Bot
 // Comandos: .ssa / .ss
 //
 //  • Video  → sticker animado con el audio del propio video.
 //  • Imagen / sticker → abre una sesión de 60 s; manda o responde un
 //    audio / nota de voz / video y el bot lo pega al sticker.
 //  • Imagen con .ss respondiendo a un audio → se une directo.
+//
+// Nombre del paquete: "Pantheon Bot".  Autor: lo que escribas después del comando.
+//   .ss Fabi        → paquete "Pantheon Bot" · autor "Fabi"
+//   .ss             → solo "Pantheon Bot" (sin autor)
+//
+// Lienzo para videos verticales / no cuadrados (banderas opcionales):
+//   .ss -b   → fondo borroso del mismo video (por defecto)
+//   .ss -c   → recortar para llenar todo el cuadro
+//   .ss -n   → normal (bordes transparentes)
+//   Se pueden combinar:  .ss -c Fabi
 //
 // Requiere: ffmpeg instalado y el paquete node-webpmux.
 import fs from 'fs'
@@ -22,6 +32,13 @@ const execFileAsync = promisify(execFile)
 const MAX_DURATION = 60
 const SESSION_SECONDS = 60
 const MAX_STICKER_BYTES = 900 * 1024
+
+// Nombre que sale en el sticker como "paquete"
+const PACK_NAME = 'Pantheon Bot'
+const MAX_AUTHOR_LENGTH = 40
+
+// Lienzo por defecto para videos: 'blur' (fondo borroso) | 'crop' (recortar) | 'fit' (transparente)
+const DEFAULT_CANVAS = 'blur'
 
 // Nivel de compresión de libwebp (0 = más rápido y más pesado, 6 = más lento y más liviano)
 const WEBP_COMPRESSION_LEVEL = 2
@@ -121,12 +138,30 @@ function clearSession(key) {
   sessions.delete(key)
 }
 
+// ================= Argumentos: autor + lienzo =================
+// ".ss -c Fabi" → { canvas: 'crop', author: 'Fabi' }
+function parseArgs(text, m) {
+  let canvas = DEFAULT_CANVAS
+  const words = []
+  for (const w of String(text || '').trim().split(/\s+/).filter(Boolean)) {
+    const lw = w.toLowerCase()
+    if (lw === '-b' || lw === '-blur') canvas = 'blur'
+    else if (lw === '-c' || lw === '-crop') canvas = 'crop'
+    else if (lw === '-n' || lw === '-normal') canvas = 'fit'
+    else words.push(w)
+  }
+  const typed = words.join(' ').slice(0, MAX_AUTHOR_LENGTH)
+  // Sin nombre escrito → autor vacío (solo se ve "Pantheon Bot")
+  const author = typed
+  return { canvas, author, rest: words.join(' ') }
+}
+
 // ================= Sticker (webp + exif) =================
-async function addExif(webpBuffer) {
+async function addExif(webpBuffer, meta = {}) {
   const json = {
-    'sticker-pack-id': 'ssa-bot',
-    'sticker-pack-name': String(global.packN || ''),
-    'sticker-pack-publisher': String(global.authN || ''),
+    'sticker-pack-id': 'pantheon-bot',
+    'sticker-pack-name': String(meta.packname ?? PACK_NAME),
+    'sticker-pack-publisher': String(meta.author ?? ''),
     emojis: ['🔊']
   }
   const exifAttr = Buffer.from([
@@ -148,7 +183,19 @@ function isWebpAnimated(buf) {
   return buf.includes(Buffer.from('ANMF'))
 }
 
-const VF_BASE = 'scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000,setsar=1'
+// ---- Lienzos 512x512 ----
+// fit  : el video entero, con bordes transparentes (como antes)
+const VF_FIT = 'scale=512:512:force_original_aspect_ratio=decrease,format=rgba,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=#00000000,setsar=1'
+// crop : llena todo el cuadro recortando lo que sobra
+const VF_CROP = 'scale=512:512:force_original_aspect_ratio=increase,crop=512:512,format=rgba,setsar=1'
+// blur : el video entero al centro sobre un fondo borroso del mismo video
+const VF_BLUR =
+  'split=2[bg][fg];' +
+  '[bg]scale=512:512:force_original_aspect_ratio=increase,crop=512:512,boxblur=12:3[b];' +
+  '[fg]scale=512:512:force_original_aspect_ratio=decrease[f];' +
+  '[b][f]overlay=(W-w)/2:(H-h)/2,format=rgba,setsar=1'
+
+const canvasFilter = (mode) => (mode === 'crop' ? VF_CROP : mode === 'fit' ? VF_FIT : VF_BLUR)
 
 async function imageToWebp(media) {
   return withRetry(() => withWorkDir(async (dir) => {
@@ -156,7 +203,7 @@ async function imageToWebp(media) {
     const tmpOut = path.join(dir, randomFileName('webp'))
     await fs.promises.writeFile(tmpIn, media)
     await execFileAsync('ffmpeg', [
-      '-y', '-i', tmpIn, '-vf', VF_BASE,
+      '-y', '-i', tmpIn, '-vf', VF_FIT,
       '-c:v', 'libwebp', '-lossless', '0', '-q:v', '80',
       '-frames:v', '1', '-an', tmpOut
     ])
@@ -173,7 +220,7 @@ function perfilesPara(seconds) {
   return [[10, 16], [8, 10], [6, 7], [5, 5], [4, 4]]
 }
 
-async function videoToWebp(media, seconds = MAX_DURATION) {
+async function videoToWebp(media, seconds = MAX_DURATION, canvas = DEFAULT_CANVAS) {
   return withRetry(() => withWorkDir(async (dir) => {
     const tmpIn = path.join(dir, randomFileName('mp4'))
     const tmpOut = path.join(dir, randomFileName('webp'))
@@ -181,6 +228,7 @@ async function videoToWebp(media, seconds = MAX_DURATION) {
 
     // Lienzo siempre 512x512 (si no, WhatsApp lo muestra mal).
     const perfiles = perfilesPara(seconds)
+    const vfCanvas = canvasFilter(canvas)
     let out = null
     let i = 0
 
@@ -190,7 +238,7 @@ async function videoToWebp(media, seconds = MAX_DURATION) {
       // -t antes de -i: ffmpeg solo lee y decodifica la parte permitida del video
       await execFileAsync('ffmpeg', [
         '-y', '-t', String(seconds), '-i', tmpIn,
-        '-vf', `fps=${fps},${VF_BASE}`,
+        '-vf', `fps=${fps},${vfCanvas}`,
         '-c:v', 'libwebp', '-lossless', '0',
         '-compression_level', String(WEBP_COMPRESSION_LEVEL),
         '-q:v', String(q), '-loop', '0', '-preset', 'default',
@@ -208,11 +256,11 @@ async function videoToWebp(media, seconds = MAX_DURATION) {
   }))
 }
 
-async function buildSticker(buffer, kind, seconds) {
+async function buildSticker(buffer, kind, seconds, meta, canvas) {
   let raw = buffer
-  if (kind === 'video') raw = await videoToWebp(buffer, seconds)
+  if (kind === 'video') raw = await videoToWebp(buffer, seconds, canvas)
   else if (kind === 'image') raw = await imageToWebp(buffer)
-  return await addExif(raw)
+  return await addExif(raw, meta)
 }
 
 async function videoSeconds(buffer, fallback = 0) {
@@ -299,6 +347,13 @@ function patchProto(p) {
   if (!M || M.__audioStickerPatched) return
   if (!M.StickerMessage || !M.AudioMessage || !M.FutureProofMessage) return
 
+  // Si la librería ya trae los dos campos (p. ej. ultra-baileys 7.0.1), NO se parchea:
+  // parchear encima escribiría los campos dos veces y el sticker llegaría dañado.
+  if ('audioMessage' in M.StickerMessage.prototype && 'audioStickerMessage' in M.prototype) {
+    M.__audioStickerPatched = true
+    return
+  }
+
   const prevStickerEncode = M.StickerMessage.encode
   M.StickerMessage.encode = function (message, writer) {
     const w = prevStickerEncode.call(this, message, writer)
@@ -379,7 +434,12 @@ async function sendAudioSticker(conn, m, stickerBuffer, isAnimated, audioMessage
     ? generateMessageIDV2(conn.user?.id)
     : typeof generateMessageID === 'function' ? generateMessageID() : undefined
 
-  await conn.relayMessage(m.chat, payload, messageId ? { messageId } : {})
+  // type "text": sin esto, con ultra-baileys 7.0.1 el sticker salía como "media",
+  // WhatsApp lo aceptaba (✅) pero no se mostraba en el chat.
+  await conn.relayMessage(m.chat, payload, {
+    ...(messageId ? { messageId } : {}),
+    additionalAttributes: { type: 'text' }
+  })
 }
 
 // ================= Sesiones =================
@@ -452,7 +512,8 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 
   const key = sessionKey(m)
   const session = sessions.get(key)
-  const arg = String(text || '').trim().toLowerCase()
+  const { canvas, author, rest } = parseArgs(text, m)
+  const arg = rest.toLowerCase()
 
   // Cancelar
   if (/^(cancelar|cancel|stop)$/.test(arg)) {
@@ -471,9 +532,9 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
 
   if (!visual) {
     if (session) {
-      const rest = Math.max(1, Math.ceil((session.expiresAt - Date.now()) / 1000))
+      const left = Math.max(1, Math.ceil((session.expiresAt - Date.now()) / 1000))
       return m.reply(
-        `⏳ *Tu sticker sigue esperando audio (${rest}s).*\n\n` +
+        `⏳ *Tu sticker sigue esperando audio (${left}s).*\n\n` +
         `Manda un audio / nota de voz o responde a uno con *${pref}${command}*.\n` +
         `❌ Para cancelar: *${pref}${command} cancelar*`
       )
@@ -488,6 +549,8 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
       `🧩 *Responde a una imagen, sticker o video para crear un sticker con audio.*\n\n` +
       `✳️ *Con video:* responde al video con *${pref}${command}* y sale el sticker animado con su sonido.\n\n` +
       `✳️ *Con imagen o sticker:* responde con *${pref}${command}* y después manda (o responde) el audio / nota de voz.\n\n` +
+      `✍️ *Autor:* escribe el nombre después del comando, ej. *${pref}${command} Fabi*\n\n` +
+      `🖼️ *Lienzo del video:* *-b* fondo borroso (por defecto) · *-c* recortar · *-n* normal\n\n` +
       `🎧 Máximo *${MAX_DURATION} segundos* de audio.`
     )
   }
@@ -497,6 +560,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
     const t0 = Date.now()
 
     const visualBuf = await download(visual)
+    const meta = { packname: PACK_NAME, author }
 
     // Duración real del video (si el mensaje ya la trae, no se lanza otro ffmpeg)
     let realSeconds = 0
@@ -517,9 +581,9 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
     // 1) Sticker (conversión + sube a WhatsApp) en paralelo con el audio
     const makeSticker = async () => {
       const t = Date.now()
-      const buf = await buildSticker(visualBuf, visual.kind, visualSeconds)
+      const buf = await buildSticker(visualBuf, visual.kind, visualSeconds, meta, canvas)
       const isAnimated = visual.kind === 'video' || isWebpAnimated(buf)
-      console.log(`[ssa] Sticker convertido en ${secondsSince(t)}s (${(buf.length / 1024).toFixed(0)} KB)`)
+      console.log(`[ssa] Sticker convertido en ${secondsSince(t)}s (${(buf.length / 1024).toFixed(0)} KB, lienzo ${canvas})`)
       return { buf, isAnimated }
     }
 
