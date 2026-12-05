@@ -9,7 +9,7 @@ import yts from 'yt-search';
 const execFileAsync = promisify(execFile);
 
 // Pon false cuando ya no quieras ver los tiempos en el chat
-const SHOW_TIMES = true;
+const SHOW_TIMES = false;
 
 const MAX_SIZE_MB = 250;
 const MAX_SIZE_BYTES = MAX_SIZE_MB * 1024 * 1024;
