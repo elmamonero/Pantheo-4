@@ -11,8 +11,8 @@
 //   .ss             → solo "Pantheon Bot" (sin autor)
 //
 // Lienzo para videos verticales / no cuadrados (banderas opcionales):
-//   .ss -b   → fondo borroso del mismo video (por defecto)
-//   .ss -c   → recortar para llenar todo el cuadro
+//   .ss -c   → recortar para llenar todo el cuadro (por defecto)
+//   .ss -b   → fondo borroso del mismo video
 //   .ss -n   → normal (bordes transparentes)
 //   Se pueden combinar:  .ss -c Fabi
 //
@@ -37,8 +37,8 @@ const MAX_STICKER_BYTES = 900 * 1024
 const PACK_NAME = 'Pantheon Bot'
 const MAX_AUTHOR_LENGTH = 40
 
-// Lienzo por defecto para videos: 'blur' (fondo borroso) | 'crop' (recortar) | 'fit' (transparente)
-const DEFAULT_CANVAS = 'blur'
+// Lienzo por defecto para videos: 'crop' (recortar y llenar) | 'blur' (fondo borroso) | 'fit' (transparente)
+const DEFAULT_CANVAS = 'crop'
 
 // Nivel de compresión de libwebp (0 = más rápido y más pesado, 6 = más lento y más liviano)
 const WEBP_COMPRESSION_LEVEL = 2
@@ -550,7 +550,7 @@ let handler = async (m, { conn, text, usedPrefix, command }) => {
       `✳️ *Con video:* responde al video con *${pref}${command}* y sale el sticker animado con su sonido.\n\n` +
       `✳️ *Con imagen o sticker:* responde con *${pref}${command}* y después manda (o responde) el audio / nota de voz.\n\n` +
       `✍️ *Autor:* escribe el nombre después del comando, ej. *${pref}${command} Fabi*\n\n` +
-      `🖼️ *Lienzo del video:* *-b* fondo borroso (por defecto) · *-c* recortar · *-n* normal\n\n` +
+      `🖼️ *Lienzo del video:* *-c* recortar y llenar (por defecto) · *-b* fondo borroso · *-n* normal\n\n` +
       `🎧 Máximo *${MAX_DURATION} segundos* de audio.`
     )
   }
