@@ -11,6 +11,9 @@ const APIKEY = 'Egoista-Stellar';
 const BASE = 'https://api.stellarwa.xyz';
 const ENDPOINT = '/dl/ytmp3';
 
+// Pon false cuando ya no quieras ver los tiempos en el chat
+const SHOW_TIMES = true;
+
 const MAX_SIZE_MB = 250;
 const MAX_SIZE_BYTES = MAX_SIZE_MB * 1024 * 1024;
 
@@ -36,6 +39,11 @@ const QUALITY_TAGS = [
 function addDebug(debug, message) {
   console.log('[TESTPLAY]', message);
   debug.push(message);
+}
+
+// Segundos transcurridos desde un instante
+function secondsSince(start) {
+  return ((Date.now() - start) / 1000).toFixed(1);
 }
 
 function cleanTitle(title) {
@@ -283,8 +291,10 @@ async function getStellarData(youtubeUrl, debug) {
 }
 
 // Obtiene el audio y lo deja listo como MP3
-async function downloadAudio(youtubeUrl, tempDir, debug) {
+async function downloadAudio(youtubeUrl, tempDir, debug, times) {
+  const apiStart = Date.now();
   const info = await getStellarData(youtubeUrl, debug);
+  times.api = secondsSince(apiStart);
 
   const inputPath = path.join(tempDir, 'orig.bin');
   const outputPath = path.join(tempDir, 'audio.mp3');
@@ -292,6 +302,8 @@ async function downloadAudio(youtubeUrl, tempDir, debug) {
   if (info.buffer) {
     await fs.promises.writeFile(inputPath, info.buffer);
   } else {
+    const dlStart = Date.now();
+
     const audioResponse = await fetchWithTimeout(
       info.audioUrl,
       {
@@ -335,6 +347,8 @@ async function downloadAudio(youtubeUrl, tempDir, debug) {
     if (downloaded === 0) {
       throw new Error('Descarga vacía.');
     }
+
+    times.download = secondsSince(dlStart);
   }
 
   // Si ya es MP3, no hace falta convertir (ahorra tiempo)
@@ -358,10 +372,12 @@ async function downloadAudio(youtubeUrl, tempDir, debug) {
   }
 
   // Si no es MP3 se convierte; si ffmpeg falla, se envía el original
+  const convertStart = Date.now();
   let finalPath = outputPath;
 
   try {
     await convertAudio(inputPath, outputPath);
+    times.ffmpeg = secondsSince(convertStart);
   } catch (error) {
     addDebug(debug, `ffmpeg falló, se usa el original: ${error.message}`);
     finalPath = inputPath;
@@ -385,6 +401,8 @@ const handler = async (m, { conn, args }) => {
   }
 
   const debug = [];
+  const times = {};
+  const totalStart = Date.now();
   let tempDir;
 
   try {
@@ -392,9 +410,13 @@ const handler = async (m, { conn, args }) => {
 
     let url = getYouTubeUrl(query);
     let searchData = null;
+    let infoPromise = null;
 
     if (!url) {
+      // Búsqueda por nombre
+      const searchStart = Date.now();
       const results = await yts(query);
+      times.search = secondsSince(searchStart);
 
       searchData = results?.videos?.[0] || null;
 
@@ -405,15 +427,27 @@ const handler = async (m, { conn, args }) => {
 
       url = searchData.url;
     } else {
-      // Si pasó un enlace, buscamos los datos del video para la tarjeta
+      // Enlace directo: los datos del video se piden en paralelo
       const id = getVideoId(url);
 
       if (id) {
-        searchData = await yts({ videoId: id }).catch(() => null);
+        infoPromise = yts({ videoId: id }).catch(() => null);
       }
     }
 
     addDebug(debug, `Video: ${url}`);
+
+    tempDir = await fs.promises.mkdtemp(
+      path.join(os.tmpdir(), 'testplay-')
+    );
+
+    // La descarga empieza YA, sin esperar la tarjeta
+    const downloadPromise = downloadAudio(url, tempDir, debug, times);
+    downloadPromise.catch(() => {}); // evita aviso de promesa sin manejar
+
+    if (infoPromise) {
+      searchData = await infoPromise;
+    }
 
     const videoId = getVideoId(url);
 
@@ -435,7 +469,7 @@ const handler = async (m, { conn, args }) => {
       `↳ 🔗 *𝖤𝗇𝗅𝖺𝖼𝖾:* ${url}\n\n` +
       `⚡ 𝖯𝖺𝗇𝗍𝗁𝖾𝗈𝗇 𝖡𝗈𝗍`;
 
-    // Enviamos la tarjeta ya, mientras se descarga el audio
+    // La tarjeta se envía mientras el audio se descarga
     const cardPromise = thumbnail
       ? conn
           .sendMessage(
@@ -446,20 +480,15 @@ const handler = async (m, { conn, args }) => {
           .catch(() => m.reply(caption))
       : m.reply(caption);
 
-    tempDir = await fs.promises.mkdtemp(
-      path.join(os.tmpdir(), 'testplay-')
-    );
-
-    const [result] = await Promise.all([
-      downloadAudio(url, tempDir, debug),
-      cardPromise
-    ]);
+    const [result] = await Promise.all([downloadPromise, cardPromise]);
 
     const safeTitle =
       String(title)
         .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
         .trim()
         .slice(0, 150) || 'Audio';
+
+    const sendStart = Date.now();
 
     await conn.sendMessage(
       m.chat,
@@ -472,7 +501,23 @@ const handler = async (m, { conn, args }) => {
       { quoted: m }
     );
 
+    times.send = secondsSince(sendStart);
+
     await m.react('✅').catch(() => {});
+
+    // Tiempos de cada paso por el chat
+    if (SHOW_TIMES) {
+      const lines = [
+        times.search ? `🔎 Búsqueda YouTube: ${times.search}s` : null,
+        times.api ? `🌐 API Stellar: ${times.api}s` : null,
+        times.download ? `⬇️ Descarga del enlace: ${times.download}s` : null,
+        times.ffmpeg ? `🎛️ Conversión ffmpeg: ${times.ffmpeg}s` : null,
+        times.send ? `📤 Envío a WhatsApp: ${times.send}s` : null,
+        `⏱️ Total: ${secondsSince(totalStart)}s`
+      ].filter(Boolean);
+
+      await m.reply(lines.join('\n'));
+    }
   } catch (error) {
     console.error('[TESTPLAY] Error:', error);
     await m.react('❌').catch(() => {});
