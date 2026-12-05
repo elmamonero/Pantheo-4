@@ -1,16 +1,47 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import yts from 'yt-search';
 
 const execFileAsync = promisify(execFile);
 
+// Pon false cuando ya no quieras ver los tiempos en el chat
+const SHOW_TIMES = true;
+
 const MAX_SIZE_MB = 250;
 const MAX_SIZE_BYTES = MAX_SIZE_MB * 1024 * 1024;
+const MIN_AUDIO_BYTES = 20 * 1024; // menos de esto no es un audio real
+const ATTEMPT_TIMEOUT_MS = 60_000; // tiempo máximo por cada API
+
+// Caché: si piden la misma canción otra vez, se envía al instante
+const CACHE_DIR = path.join(os.tmpdir(), 'play-cache');
+const CACHE_MAX_FILES = 40;
+const CACHE_TTL_MS = 6 * 60 * 60 * 1000; // 6 horas
+
+const APIKEY = 'Egoista-Stellar';
+const BASE = 'https://api.stellarwa.xyz';
 
 const APIS = [
+  {
+    name: 'Stellar',
+    url: `${BASE}/dl/ytmp3?url=`,
+    params: APIKEY,
+    getAudioUrl: data =>
+      data?.result?.dl ||
+      data?.result?.download ||
+      data?.data?.download ||
+      data?.download ||
+      data?.dl,
+    getTitle: data =>
+      data?.result?.title || data?.data?.title || data?.title,
+    getThumb: data =>
+      data?.result?.thumbnail || data?.data?.thumbnail || data?.thumbnail,
+    getDuration: data =>
+      data?.result?.duration || data?.data?.duration || data?.duration
+  },
   {
     name: 'OrbitX',
     method: 'POST',
@@ -56,19 +87,6 @@ const APIS = [
       data?.result?.thumb,
     getDuration: data =>
       data?.data?.duration || data?.duration || data?.result?.duration
-  },
-  {
-    name: 'Stellar-v2-Yuki',
-    url: 'https://api.stellarwa.xyz/dl/ytmp3?url=',
-    params: 'stellarwa-2026.xyz@maia@20-12-2025',
-    getAudioUrl: data =>
-      data?.result?.dl || data?.data?.download || data?.download,
-    getTitle: data =>
-      data?.result?.title || data?.data?.title || data?.title,
-    getThumb: data =>
-      data?.result?.thumbnail || data?.data?.thumbnail || data?.thumbnail,
-    getDuration: data =>
-      data?.result?.duration || data?.data?.duration || data?.duration
   },
   {
     name: 'Yuki',
@@ -162,6 +180,10 @@ function formatDuration(duration) {
   return `${minutes}:${String(rest).padStart(2, '0')}`;
 }
 
+function secondsSince(start) {
+  return ((Date.now() - start) / 1000).toFixed(1);
+}
+
 function getYouTubeUrl(value) {
   try {
     const parsed = new URL(value);
@@ -179,19 +201,116 @@ function getYouTubeUrl(value) {
   }
 }
 
-async function fetchWithTimeout(url, options, milliseconds) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), milliseconds);
+function getVideoId(url) {
+  return (
+    String(url).match(
+      /(?:v=|youtu\.be\/|shorts\/|embed\/)([a-zA-Z0-9_-]{11})/
+    )?.[1] || null
+  );
+}
+
+// ¿Los primeros bytes corresponden a un MP3?
+function isMp3Buffer(buf) {
+  if (!buf || buf.length < 4) return false;
+
+  return (
+    buf.toString('latin1', 0, 3) === 'ID3' ||
+    (buf[0] === 0xff && (buf[1] & 0xe0) === 0xe0)
+  );
+}
+
+async function readHead(filePath, size = 12) {
+  const head = Buffer.alloc(size);
+  const fd = await fs.promises.open(filePath, 'r');
 
   try {
-    return await fetch(url, { ...options, signal: controller.signal });
+    await fd.read(head, 0, size, 0);
   } finally {
-    clearTimeout(timeout);
+    await fd.close();
+  }
+
+  return head;
+}
+
+// ───────────────────────── CACHÉ ─────────────────────────
+
+const cacheMeta = new Map(); // key -> { filePath, title, thumbnail, duration, time }
+const inflight = new Map(); // key -> promesa en curso (evita descargar 2 veces lo mismo)
+
+try {
+  fs.rmSync(CACHE_DIR, { recursive: true, force: true });
+  fs.mkdirSync(CACHE_DIR, { recursive: true });
+} catch {}
+
+function cacheKey(url) {
+  return (
+    getVideoId(url) ||
+    crypto.createHash('sha1').update(url).digest('hex').slice(0, 16)
+  );
+}
+
+function removeFromCache(key) {
+  const meta = cacheMeta.get(key);
+  cacheMeta.delete(key);
+
+  if (meta?.filePath) {
+    fs.promises.unlink(meta.filePath).catch(() => {});
   }
 }
 
+function getCached(key) {
+  const meta = cacheMeta.get(key);
+
+  if (!meta) return null;
+
+  if (
+    Date.now() - meta.time > CACHE_TTL_MS ||
+    !fs.existsSync(meta.filePath)
+  ) {
+    removeFromCache(key);
+    return null;
+  }
+
+  // Lo movemos al final (más reciente)
+  cacheMeta.delete(key);
+  cacheMeta.set(key, meta);
+
+  return meta;
+}
+
+async function moveFile(from, to) {
+  try {
+    await fs.promises.rename(from, to);
+  } catch {
+    await fs.promises.copyFile(from, to);
+  }
+}
+
+async function saveToCache(key, fromPath, meta) {
+  await fs.promises.mkdir(CACHE_DIR, { recursive: true });
+
+  const dest = path.join(CACHE_DIR, `${key}.mp3`);
+  await moveFile(fromPath, dest);
+
+  cacheMeta.delete(key);
+  cacheMeta.set(key, { ...meta, filePath: dest, time: Date.now() });
+
+  // Limpieza de entradas viejas
+  for (const [k, v] of cacheMeta) {
+    if (Date.now() - v.time > CACHE_TTL_MS) removeFromCache(k);
+  }
+
+  while (cacheMeta.size > CACHE_MAX_FILES) {
+    removeFromCache(cacheMeta.keys().next().value);
+  }
+
+  return dest;
+}
+
+// ───────────────────────── DESCARGA ─────────────────────────
+
 // Convierte a MP3 (compatible con iPhone y Android)
-async function convertAudio(inputPath, outputPath) {
+async function convertAudio(inputPath, outputPath, signal) {
   await execFileAsync(
     'ffmpeg',
     [
@@ -208,7 +327,7 @@ async function convertAudio(inputPath, outputPath) {
       '-ac', '2',
       outputPath
     ],
-    { timeout: 180_000, maxBuffer: 1024 * 1024 }
+    { timeout: 180_000, maxBuffer: 1024 * 1024, signal }
   );
 
   const stats = await fs.promises.stat(outputPath);
@@ -218,77 +337,19 @@ async function convertAudio(inputPath, outputPath) {
   }
 }
 
-async function downloadSingleApi(api, index, youtubeUrl, tempDir) {
-  const inputPath = path.join(tempDir, `orig-${index}.bin`);
-  const outputPath = path.join(tempDir, `audio-${index}.mp3`);
-
-  const isPost = api.method === 'POST';
-
-  const key = api.params
-    ? `&key=${encodeURIComponent(api.params)}`
-    : '';
-
-  const endpoint = isPost
-    ? api.url
-    : `${api.url}${encodeURIComponent(youtubeUrl)}${key}`;
-
-  // 20 segundos para recibir respuesta de la API
-  const response = await fetchWithTimeout(
-    endpoint,
-    {
-      method: isPost ? 'POST' : 'GET',
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-        Accept: 'application/json',
-        ...(isPost ? { 'Content-Type': 'application/json' } : {}),
-        ...(api.headers || {})
-      },
-      ...(isPost ? { body: JSON.stringify(api.body(youtubeUrl)) } : {})
-    },
-    20000
-  );
-
-  if (!response.ok) {
-    throw new Error(`HTTP ${response.status}.`);
-  }
-
-  const data = await response.json();
-  const audioUrl = api.getAudioUrl(data);
-
-  if (!audioUrl) {
-    throw new Error('No devolvió enlace de descarga.');
-  }
-
-  // 20 segundos para descargar el archivo de audio desde el CDN
-  const audioResponse = await fetchWithTimeout(
-    audioUrl,
-    {
-      headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
-        Accept: '*/*',
-        Referer: 'https://savetube.vip/'
-      }
-    },
-    20000
-  );
-
-  if (!audioResponse.ok) {
-    throw new Error(`CDN HTTP ${audioResponse.status}.`);
-  }
-
-  const declaredSize = Number(
-    audioResponse.headers.get('content-length')
-  );
+// Guarda el cuerpo de una respuesta en un archivo, con límite de tamaño
+async function saveBody(response, filePath) {
+  const declaredSize = Number(response.headers.get('content-length'));
 
   if (declaredSize > MAX_SIZE_BYTES) {
     throw new Error(`Supera ${MAX_SIZE_MB} MB.`);
   }
 
-  const file = await fs.promises.open(inputPath, 'w');
+  const file = await fs.promises.open(filePath, 'w');
   let downloaded = 0;
 
   try {
-    for await (const chunk of audioResponse.body) {
+    for await (const chunk of response.body) {
       downloaded += chunk.length;
 
       if (downloaded > MAX_SIZE_BYTES) {
@@ -301,39 +362,209 @@ async function downloadSingleApi(api, index, youtubeUrl, tempDir) {
     await file.close();
   }
 
-  if (downloaded === 0) {
-    throw new Error('Descarga vacía.');
+  if (downloaded < MIN_AUDIO_BYTES) {
+    throw new Error('Descarga vacía o demasiado pequeña.');
   }
 
-  await convertAudio(inputPath, outputPath);
+  return downloaded;
+}
 
-  return {
-    apiName: api.name,
-    filePath: outputPath,
-    title: api.getTitle(data),
-    thumbnail: api.getThumb(data),
-    duration: formatDuration(api.getDuration(data))
-  };
+async function downloadSingleApi(api, index, youtubeUrl, tempDir, masterSignal) {
+  const inputPath = path.join(tempDir, `orig-${index}.bin`);
+  const outputPath = path.join(tempDir, `audio-${index}.mp3`);
+
+  // Cada intento se cancela si otra API ya ganó o si se pasa del tiempo
+  const ctl = new AbortController();
+  const abort = () => ctl.abort();
+
+  if (masterSignal.aborted) abort();
+  masterSignal.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, ATTEMPT_TIMEOUT_MS);
+
+  const started = Date.now();
+
+  try {
+    const isPost = api.method === 'POST';
+
+    const key = api.params
+      ? `&key=${encodeURIComponent(api.params)}`
+      : '';
+
+    const endpoint = isPost
+      ? api.url
+      : `${api.url}${encodeURIComponent(youtubeUrl)}${key}`;
+
+    const response = await fetch(endpoint, {
+      method: isPost ? 'POST' : 'GET',
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+        Accept: '*/*',
+        ...(isPost ? { 'Content-Type': 'application/json' } : {}),
+        ...(api.headers || {})
+      },
+      ...(isPost ? { body: JSON.stringify(api.body(youtubeUrl)) } : {}),
+      signal: ctl.signal
+    });
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}.`);
+    }
+
+    const contentType = (
+      response.headers.get('content-type') || ''
+    ).toLowerCase();
+
+    let meta = { title: null, thumbnail: null, duration: null };
+    let mediaResponse;
+
+    if (/json|text/.test(contentType)) {
+      // La API devolvió JSON con un enlace de descarga
+      const raw = await response.text();
+      let data;
+
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        throw new Error('La respuesta no es JSON válido.');
+      }
+
+      const audioUrl = api.getAudioUrl(data);
+
+      if (!audioUrl) {
+        throw new Error(data?.message || 'No devolvió enlace de descarga.');
+      }
+
+      meta = {
+        title: api.getTitle(data),
+        thumbnail: api.getThumb(data),
+        duration: formatDuration(api.getDuration(data))
+      };
+
+      mediaResponse = await fetch(audioUrl, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)',
+          Accept: '*/*',
+          Referer: 'https://savetube.vip/'
+        },
+        signal: ctl.signal
+      });
+
+      if (!mediaResponse.ok) {
+        throw new Error(`CDN HTTP ${mediaResponse.status}.`);
+      }
+    } else {
+      // La API devolvió el audio directo (como Stellar)
+      mediaResponse = response;
+    }
+
+    await saveBody(mediaResponse, inputPath);
+
+    // Si ya es MP3 no hace falta convertir (ahorra varios segundos)
+    let finalPath = inputPath;
+
+    if (!isMp3Buffer(await readHead(inputPath))) {
+      await convertAudio(inputPath, outputPath, ctl.signal);
+      finalPath = outputPath;
+    }
+
+    return {
+      apiName: api.name,
+      filePath: finalPath,
+      title: meta.title,
+      thumbnail: meta.thumbnail,
+      duration: meta.duration || '00:00',
+      elapsed: secondsSince(started)
+    };
+  } finally {
+    clearTimeout(timer);
+    masterSignal.removeEventListener('abort', abort);
+  }
 }
 
 async function getAudioFromApis(youtubeUrl, tempDir) {
-  console.log('[YT-PLAY] Iniciando carrera simultánea de 20s entre todas las APIs...');
+  const master = new AbortController();
+  const failures = [];
 
-  const promises = APIS.map((api, index) =>
-    downloadSingleApi(api, index, youtubeUrl, tempDir).catch(error => {
-      console.warn(`[YT-PLAY] ${api.name} falló en la carrera:`, error.message);
-      throw error;
-    })
+  const attempts = APIS.map((api, index) =>
+    downloadSingleApi(api, index, youtubeUrl, tempDir, master.signal).catch(
+      error => {
+        // Las canceladas porque otra ganó no cuentan como fallo
+        if (!master.signal.aborted) {
+          const reason =
+            error?.name === 'AbortError'
+              ? 'Se pasó del tiempo.'
+              : error?.message || 'Error desconocido.';
+
+          failures.push(`• ${api.name}: ${reason}`);
+          console.warn(`[YT-PLAY] ${api.name} falló:`, reason);
+        }
+
+        throw error;
+      }
+    )
   );
 
   try {
-    const result = await Promise.any(promises);
-    console.log(`[YT-PLAY] ¡Ganó la carrera ${result.apiName}!`);
+    const result = await Promise.any(attempts);
+    console.log(
+      `[YT-PLAY] Ganó ${result.apiName} en ${result.elapsed}s`
+    );
+    master.abort(); // cancela las demás para no gastar internet ni CPU
     return result;
-  } catch (aggregateError) {
-    throw new Error('Ninguna fuente pudo completar la descarga y conversión a tiempo.');
+  } catch {
+    master.abort();
+    throw new Error(
+      `Ninguna fuente pudo completar la descarga.\n${failures.join('\n')}`
+    );
   }
 }
+
+// Devuelve el audio desde la caché o lo descarga (una sola vez por video)
+async function getAudio(url) {
+  const key = cacheKey(url);
+
+  const cached = getCached(key);
+
+  if (cached) {
+    return { ...cached, apiName: 'Caché', elapsed: '0.0' };
+  }
+
+  if (inflight.has(key)) {
+    return inflight.get(key);
+  }
+
+  const promise = (async () => {
+    const tempDir = await fs.promises.mkdtemp(
+      path.join(os.tmpdir(), 'play-')
+    );
+
+    try {
+      const result = await getAudioFromApis(url, tempDir);
+
+      const filePath = await saveToCache(key, result.filePath, {
+        title: result.title,
+        thumbnail: result.thumbnail,
+        duration: result.duration
+      });
+
+      return { ...result, filePath };
+    } finally {
+      await fs.promises
+        .rm(tempDir, { recursive: true, force: true })
+        .catch(() => {});
+    }
+  })();
+
+  inflight.set(key, promise);
+
+  try {
+    return await promise;
+  } finally {
+    inflight.delete(key);
+  }
+}
+
+// ───────────────────────── HANDLER ─────────────────────────
 
 const handler = async (m, { conn, args }) => {
   const query = args.join(' ').trim();
@@ -344,16 +575,20 @@ const handler = async (m, { conn, args }) => {
     );
   }
 
-  let tempDir;
+  const times = {};
+  const totalStart = Date.now();
 
   try {
     await m.react('🎧').catch(() => {});
 
     let url = getYouTubeUrl(query);
     let searchData = null;
+    let infoPromise = null;
 
     if (!url) {
+      const searchStart = Date.now();
       const results = await yts(query);
+      times.search = secondsSince(searchStart);
 
       searchData = results?.videos?.[0] || null;
 
@@ -363,24 +598,51 @@ const handler = async (m, { conn, args }) => {
       }
 
       url = searchData.url;
+    } else {
+      // Enlace directo: los datos del video se piden en paralelo
+      const id = getVideoId(url);
+
+      if (id) {
+        infoPromise = yts({ videoId: id }).catch(() => null);
+      }
     }
 
-    tempDir = await fs.promises.mkdtemp(
-      path.join(os.tmpdir(), 'play-')
-    );
+    // La descarga empieza YA, sin esperar nada más
+    const audioStart = Date.now();
+    const audioPromise = getAudio(url).then(result => {
+      times.audio = secondsSince(audioStart);
+      return result;
+    });
+    audioPromise.catch(() => {}); // evita aviso de promesa sin manejar
 
-    const result = await getAudioFromApis(url, tempDir);
+    if (infoPromise) {
+      searchData = await infoPromise;
+    }
+
+    // Si no tenemos el título del video, esperamos al audio para sacarlo de ahí
+    let result = null;
+
+    if (!searchData?.title) {
+      result = await audioPromise;
+    }
+
+    const videoId = getVideoId(url);
 
     const title =
-      cleanTitle(result.title || searchData?.title) || 'Audio';
+      cleanTitle(searchData?.title || result?.title) || 'Audio';
 
-    const thumbnail = result.thumbnail ||
+    const thumbnail =
       searchData?.thumbnail ||
-      searchData?.image;
+      searchData?.image ||
+      result?.thumbnail ||
+      (videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : null);
 
-    const duration = result.duration !== '00:00'
-      ? result.duration
-      : searchData?.timestamp || '00:00';
+    const duration =
+      searchData?.timestamp ||
+      (result?.duration && result.duration !== '00:00'
+        ? result.duration
+        : null) ||
+      '00:00';
 
     const channel = searchData?.author?.name || 'Canal de YouTube';
 
@@ -390,27 +652,36 @@ const handler = async (m, { conn, args }) => {
       `↳ ✨ *𝖣𝗎𝗋𝖺𝖼𝗂𝗈́𝗇:* ${duration}\n` +
       `↳ 👤 *𝖢𝖺𝗇𝖺𝗅:* ${channel}\n` +
       `↳ 🔗 *𝖤𝗇𝗅𝖺𝖼𝖾:* ${url}\n\n` +
-      `⚡ 𝖯𝖺𝗇𝗍𝗁𝖾𝗈𝗇 𝖡ot`;
+      `⚡ 𝖯𝖺𝗇𝗍𝗁𝖾𝗈𝗇 𝖡𝗈𝗍`;
 
-    if (thumbnail) {
-      await conn.sendMessage(
-        m.chat,
-        { image: { url: thumbnail }, caption },
-        { quoted: m }
-      ).catch(() => m.reply(caption));
-    } else {
-      await m.reply(caption);
-    }
+    // La tarjeta se envía mientras el audio sigue descargándose
+    const cardPromise = thumbnail
+      ? conn
+          .sendMessage(
+            m.chat,
+            { image: { url: thumbnail }, caption },
+            { quoted: m }
+          )
+          .catch(() => m.reply(caption))
+      : m.reply(caption);
 
-    const safeTitle = String(title)
-      .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
-      .trim()
-      .slice(0, 150) || 'Audio';
+    const [audio] = await Promise.all([
+      result || audioPromise,
+      cardPromise
+    ]);
+
+    const safeTitle =
+      String(title)
+        .replace(/[<>:"/\\|?*\x00-\x1F]/g, '')
+        .trim()
+        .slice(0, 150) || 'Audio';
+
+    const sendStart = Date.now();
 
     await conn.sendMessage(
       m.chat,
       {
-        audio: { url: result.filePath },
+        audio: { url: audio.filePath },
         mimetype: 'audio/mpeg',
         fileName: `${safeTitle}.mp3`,
         ptt: false
@@ -418,18 +689,31 @@ const handler = async (m, { conn, args }) => {
       { quoted: m }
     );
 
+    times.send = secondsSince(sendStart);
+
     await m.react('✅').catch(() => {});
+
+    if (SHOW_TIMES) {
+      const lines = [
+        times.search ? `🔎 Búsqueda YouTube: ${times.search}s` : null,
+        `🏁 Fuente: ${audio.apiName} (${times.audio || audio.elapsed}s)`,
+        `📤 Envío a WhatsApp: ${times.send}s`,
+        `⏱️ Total: ${secondsSince(totalStart)}s`
+      ].filter(Boolean);
+
+      await m.reply(lines.join('\n'));
+    }
   } catch (error) {
     console.error('[YT-PLAY] Error:', error);
     await m.react('❌').catch(() => {});
-    await m.reply(`⚠️ Aviso: ${error.message || 'Falló el audio.'}`);
-  } finally {
-    if (tempDir) {
-      await fs.promises.rm(tempDir, {
-        recursive: true,
-        force: true
-      }).catch(() => {});
-    }
+
+    // Envía el error con el detalle por el chat
+    await m.reply(
+      `⚠️ *Error en .play*\n\n${error.message || 'Falló el audio.'}`.slice(
+        0,
+        3500
+      )
+    );
   }
 };
 
