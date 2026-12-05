@@ -11,6 +11,9 @@ const execFileAsync = promisify(execFile);
 // Pon false cuando ya no quieras ver los tiempos en el chat
 const SHOW_TIMES = false;
 
+// Tiempo mínimo entre la tarjeta del video y el audio
+const CARD_AUDIO_DELAY_MS = 2000;
+
 const MAX_SIZE_MB = 250;
 const MAX_SIZE_BYTES = MAX_SIZE_MB * 1024 * 1024;
 const MIN_AUDIO_BYTES = 20 * 1024; // menos de esto no es un audio real
@@ -182,6 +185,10 @@ function formatDuration(duration) {
 
 function secondsSince(start) {
   return ((Date.now() - start) / 1000).toFixed(1);
+}
+
+function sleep(milliseconds) {
+  return new Promise(resolve => setTimeout(resolve, milliseconds));
 }
 
 function getYouTubeUrl(value) {
@@ -655,20 +662,33 @@ const handler = async (m, { conn, args }) => {
       `⚡ 𝖯𝖺𝗇𝗍𝗁𝖾𝗈𝗇 𝖡𝗈𝗍`;
 
     // La tarjeta se envía mientras el audio sigue descargándose
-    const cardPromise = thumbnail
-      ? conn
-          .sendMessage(
-            m.chat,
-            { image: { url: thumbnail }, caption },
-            { quoted: m }
-          )
-          .catch(() => m.reply(caption))
-      : m.reply(caption);
+    let cardSentAt = Date.now();
+
+    const cardPromise = (
+      thumbnail
+        ? conn
+            .sendMessage(
+              m.chat,
+              { image: { url: thumbnail }, caption },
+              { quoted: m }
+            )
+            .catch(() => m.reply(caption))
+        : m.reply(caption)
+    ).then(() => {
+      cardSentAt = Date.now();
+    });
 
     const [audio] = await Promise.all([
       result || audioPromise,
       cardPromise
     ]);
+
+    // El audio sale al menos 2 segundos después de la tarjeta
+    const waitMs = CARD_AUDIO_DELAY_MS - (Date.now() - cardSentAt);
+
+    if (waitMs > 0) {
+      await sleep(waitMs);
+    }
 
     const safeTitle =
       String(title)
