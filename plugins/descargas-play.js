@@ -9,9 +9,9 @@ import yts from 'yt-search';
 const execFileAsync = promisify(execFile);
 
 // Pon false cuando ya no quieras ver los tiempos en el chat
-const SHOW_TIMES = false;
+const SHOW_TIMES = true;
 
-// Tiempo mínimo entre la tarjeta del video y el audio
+// Tiempo entre la tarjeta del video y el audio (en milisegundos)
 const CARD_AUDIO_DELAY_MS = 2000;
 
 const MAX_SIZE_MB = 250;
@@ -214,6 +214,24 @@ function getVideoId(url) {
       /(?:v=|youtu\.be\/|shorts\/|embed\/)([a-zA-Z0-9_-]{11})/
     )?.[1] || null
   );
+}
+
+// Descarga una imagen pequeña a memoria (para la portada)
+async function fetchBuffer(url, milliseconds = 8000) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), milliseconds);
+
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+
+    return Buffer.from(await response.arrayBuffer());
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 // ¿Los primeros bytes corresponden a un MP3?
@@ -614,7 +632,7 @@ const handler = async (m, { conn, args }) => {
       }
     }
 
-    // La descarga empieza YA, sin esperar nada más
+    // La descarga del audio empieza YA
     const audioStart = Date.now();
     const audioPromise = getAudio(url).then(result => {
       times.audio = secondsSince(audioStart);
@@ -626,28 +644,31 @@ const handler = async (m, { conn, args }) => {
       searchData = await infoPromise;
     }
 
-    // Si no tenemos el título del video, esperamos al audio para sacarlo de ahí
-    let result = null;
-
-    if (!searchData?.title) {
-      result = await audioPromise;
-    }
-
+    // Mientras el audio se descarga, preparamos la portada en memoria
     const videoId = getVideoId(url);
 
-    const title =
-      cleanTitle(searchData?.title || result?.title) || 'Audio';
-
-    const thumbnail =
+    const earlyThumb =
       searchData?.thumbnail ||
       searchData?.image ||
-      result?.thumbnail ||
       (videoId ? `https://i.ytimg.com/vi/${videoId}/hqdefault.jpg` : null);
+
+    const thumbPromise = earlyThumb
+      ? fetchBuffer(earlyThumb).catch(() => null)
+      : Promise.resolve(null);
+
+    // Esperamos a que el audio esté listo antes de mostrar nada
+    const audio = await audioPromise;
+    const thumbBuffer = await thumbPromise;
+
+    const title =
+      cleanTitle(searchData?.title || audio.title) || 'Audio';
+
+    const thumbnail = earlyThumb || audio.thumbnail;
 
     const duration =
       searchData?.timestamp ||
-      (result?.duration && result.duration !== '00:00'
-        ? result.duration
+      (audio.duration && audio.duration !== '00:00'
+        ? audio.duration
         : null) ||
       '00:00';
 
@@ -661,34 +682,24 @@ const handler = async (m, { conn, args }) => {
       `↳ 🔗 *𝖤𝗇𝗅𝖺𝖼𝖾:* ${url}\n\n` +
       `⚡ 𝖯𝖺𝗇𝗍𝗁𝖾𝗈𝗇 𝖡𝗈𝗍`;
 
-    // La tarjeta se envía mientras el audio sigue descargándose
-    let cardSentAt = Date.now();
-
-    const cardPromise = (
-      thumbnail
-        ? conn
-            .sendMessage(
-              m.chat,
-              { image: { url: thumbnail }, caption },
-              { quoted: m }
-            )
-            .catch(() => m.reply(caption))
-        : m.reply(caption)
-    ).then(() => {
-      cardSentAt = Date.now();
-    });
-
-    const [audio] = await Promise.all([
-      result || audioPromise,
-      cardPromise
-    ]);
-
-    // El audio sale al menos 2 segundos después de la tarjeta
-    const waitMs = CARD_AUDIO_DELAY_MS - (Date.now() - cardSentAt);
-
-    if (waitMs > 0) {
-      await sleep(waitMs);
+    // 1) Tarjeta con la información del video
+    if (thumbBuffer || thumbnail) {
+      await conn
+        .sendMessage(
+          m.chat,
+          {
+            image: thumbBuffer || { url: thumbnail },
+            caption
+          },
+          { quoted: m }
+        )
+        .catch(() => m.reply(caption));
+    } else {
+      await m.reply(caption);
     }
+
+    // 2) El audio sale poco después de la tarjeta
+    await sleep(CARD_AUDIO_DELAY_MS);
 
     const safeTitle =
       String(title)
