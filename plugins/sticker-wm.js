@@ -3,6 +3,7 @@
 //
 // • Sticker normal        → se reenvía con el nuevo paquete y autor.
 // • Sticker CON AUDIO     → se reenvía con el nuevo paquete y autor CONSERVANDO el audio.
+// • .take debug           → (respondiendo al sticker) muestra cómo le llega el mensaje al bot.
 import Crypto from 'crypto'
 import { addExif } from '../lib/sticker.js'
 
@@ -20,47 +21,82 @@ async function getBaileys() {
   throw new Error('No se encontró la librería Baileys.')
 }
 
-// ================= Detección del sticker con audio =================
-function unwrap(msg) {
-  let n = msg
-  for (let i = 0; i < 6 && n; i++) {
-    const next =
-      n.viewOnceMessage?.message ||
-      n.viewOnceMessageV2?.message ||
-      n.viewOnceMessageV2Extension?.message ||
-      n.ephemeralMessage?.message ||
-      n.documentWithCaptionMessage?.message ||
-      n.editedMessage?.message
-    if (!next) break
-    n = next
+// ================= Búsqueda del sticker con audio =================
+// Claves que NO se recorren (objetos enormes o con ciclos)
+const SKIP_KEYS = new Set(['conn', 'sock', 'ev', 'ws', 'store', 'sender', 'jpegThumbnail', 'pushName'])
+
+const isBytes = (o) => Buffer.isBuffer(o) || o instanceof Uint8Array
+
+// ¿Este objeto es un stickerMessage que trae audioMessage adentro?
+function isAudioStickerNode(o) {
+  if (!o || typeof o !== 'object' || isBytes(o)) return false
+  const a = o.audioMessage
+  if (!a || typeof a !== 'object') return false
+  if (!/webp/i.test(String(o.mimetype || ''))) return false
+  return Boolean(a.mediaKey || a.directPath || a.url)
+}
+
+// Busca de forma recursiva, sin importar cómo lo haya envuelto el bot o la librería
+function findDeep(obj, depth = 0, seen = new WeakSet()) {
+  if (!obj || typeof obj !== 'object' || isBytes(obj) || depth > 9) return null
+  if (seen.has(obj)) return null
+  seen.add(obj)
+  if (isAudioStickerNode(obj)) return obj
+  for (const k of Object.keys(obj)) {
+    if (SKIP_KEYS.has(k)) continue
+    let v
+    try { v = obj[k] } catch { continue }
+    if (!v || typeof v !== 'object') continue
+    const r = findDeep(v, depth + 1, seen)
+    if (r) return r
   }
-  return n || {}
+  return null
 }
 
-// Del mensaje citado saca el nodo stickerMessage que trae audioMessage (si lo tiene)
-function stickerNodeWithAudio(content) {
-  const c = unwrap(content)
-  const node = c.audioStickerMessage?.message?.stickerMessage || c.stickerMessage
-  return node?.audioMessage ? node : null
-}
-
-function findAudioSticker(m) {
+// Mensajes crudos donde puede estar el sticker citado
+function quotedRoots(m) {
   const q = m.quoted
-
-  // 1) Lo que el bot ya armó en m.quoted
-  const own = q?.msg
-  if (own?.audioMessage) return own
-  if (own?.message?.stickerMessage?.audioMessage) return own.message.stickerMessage
-
-  // 2) El mensaje citado "crudo"
-  const candidates = [q?.fakeObj?.message, q?.message, m.msg?.contextInfo?.quotedMessage]
-  const root = unwrap(m.message)
-  for (const v of Object.values(root || {})) {
-    if (v && typeof v === 'object' && v.contextInfo?.quotedMessage) candidates.push(v.contextInfo.quotedMessage)
+  const roots = [q?.msg, q?.fakeObj?.message, q?.message, q?.fakeObj, m.msg?.contextInfo?.quotedMessage]
+  const body = m.message || {}
+  for (const v of Object.values(body)) {
+    if (v && typeof v === 'object' && v.contextInfo?.quotedMessage) roots.push(v.contextInfo.quotedMessage)
   }
-  for (const c of candidates) {
-    if (!c) continue
-    const node = stickerNodeWithAudio(c)
+  return roots.filter(Boolean)
+}
+
+function quotedId(m) {
+  return m.quoted?.id || m.quoted?.key?.id || m.quoted?.fakeObj?.key?.id || m.msg?.contextInfo?.stanzaId || null
+}
+
+// Si el mensaje citado vino sin el audio, se busca el mensaje original guardado por el bot
+async function loadOriginal(conn, m) {
+  const id = quotedId(m)
+  if (!id) return null
+  const tries = [
+    () => conn.loadMessage?.(m.chat, id),
+    () => conn.loadMessage?.(id),
+    () => global.store?.loadMessage?.(m.chat, id),
+    () => conn.store?.loadMessage?.(m.chat, id),
+    () => global.store?.messages?.[m.chat]?.get?.(id),
+    () => conn.chats?.[m.chat]?.messages?.[id]
+  ]
+  for (const t of tries) {
+    try {
+      const r = await t()
+      if (r) return r
+    } catch {}
+  }
+  return null
+}
+
+async function findAudioSticker(conn, m) {
+  for (const root of quotedRoots(m)) {
+    const node = findDeep(root)
+    if (node) return node
+  }
+  const original = await loadOriginal(conn, m)
+  if (original) {
+    const node = findDeep(original)
     if (node) return node
   }
   return null
@@ -78,6 +114,39 @@ async function downloadSticker(m, node) {
     console.warn('[take] descarga directa falló, probando con m.quoted.download():', e?.message)
   }
   return await m.quoted?.download?.()
+}
+
+// ================= Modo debug =================
+function tree(o, depth = 0, seen = new WeakSet()) {
+  if (o === null || o === undefined) return String(o)
+  if (typeof o === 'function') return 'fn'
+  if (isBytes(o)) return `bytes(${o.length})`
+  if (typeof o !== 'object') return typeof o === 'string' ? JSON.stringify(o.slice(0, 28)) : String(o)
+  if (seen.has(o)) return '↺'
+  seen.add(o)
+  if (depth >= 5) return '{…}'
+  const keys = Object.keys(o).filter((k) => !SKIP_KEYS.has(k))
+  return '{' + keys.map((k) => {
+    let v
+    try { v = o[k] } catch { v = '?' }
+    return `${k}:${tree(v, depth + 1, seen)}`
+  }).join(', ') + '}'
+}
+
+async function debugInfo(conn, m) {
+  const q = m.quoted
+  const node = await findAudioSticker(conn, m)
+  const original = await loadOriginal(conn, m)
+  const lines = [
+    `*DEBUG TAKE*`,
+    `audio encontrado: ${node ? 'SÍ' : 'NO'}`,
+    `mtype: ${q?.mtype} | mime: ${q?.mimetype}`,
+    `claves de m.quoted: ${Object.keys(q || {}).filter((k) => !SKIP_KEYS.has(k)).join(', ')}`,
+    `m.quoted.msg: ${tree(q?.msg)}`,
+    `contextInfo.quotedMessage: ${tree(m.msg?.contextInfo?.quotedMessage)}`,
+    `mensaje original en el store: ${original ? tree(original.message || original) : 'no encontrado'}`
+  ]
+  return lines.join('\n\n').slice(0, 3800)
 }
 
 // ================= Parche de proto =================
@@ -164,7 +233,20 @@ async function resendAudioSticker(conn, m, webpBuffer, oldNode) {
     }
   }
 
-  sticker.audioMessage = { ...oldNode.audioMessage, ptt: false }
+  const a = oldNode.audioMessage
+  sticker.audioMessage = {
+    url: a.url,
+    mimetype: a.mimetype || 'audio/ogg; codecs=opus',
+    fileSha256: a.fileSha256,
+    fileLength: a.fileLength,
+    seconds: a.seconds,
+    ptt: false,
+    mediaKey: a.mediaKey,
+    fileEncSha256: a.fileEncSha256,
+    directPath: a.directPath,
+    mediaKeyTimestamp: a.mediaKeyTimestamp,
+    waveform: a.waveform
+  }
 
   const payload = {
     audioStickerMessage: { message: { stickerMessage: sticker } },
@@ -186,11 +268,16 @@ async function resendAudioSticker(conn, m, webpBuffer, oldNode) {
 let handler = async (m, { conn, text }) => {
   if (!m.quoted) return m.reply(`*[ ℹ️ ] Responde al sticker.*`)
 
+  // Modo debug: .take debug
+  if (String(text || '').trim().toLowerCase() === 'debug') {
+    return m.reply(await debugInfo(conn, m))
+  }
+
   let [packname, ...author] = String(text || '').split('|')
   author = (author || []).join('|')
 
   // ---------- Sticker CON audio ----------
-  const audioNode = findAudioSticker(m)
+  const audioNode = await findAudioSticker(conn, m)
   if (audioNode) {
     try {
       const img = await downloadSticker(m, audioNode)
@@ -203,6 +290,7 @@ let handler = async (m, { conn, text }) => {
       return m.reply(`*[ ❌ ] No se pudo cambiar el nombre del sticker con audio.*`)
     }
   }
+  console.warn('[take] No se encontró audio en el sticker citado (se manda como sticker normal). Usa ".take debug" para ver la estructura.')
 
   // ---------- Sticker normal ----------
   let stiker = false
@@ -225,4 +313,3 @@ handler.tags = ['sticker']
 handler.command = ['take', 'wm']
 
 export default handler
-
