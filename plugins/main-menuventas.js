@@ -4,7 +4,7 @@ const handler = async (m, { conn, usedPrefix, isPrems }) => {
   try {
     await m.react('🛍️');
 
-    let img = 'https://evogb.win/Menu'; // Puedes cambiar el enlace de la imagen si deseas otra para el menú de ventas
+    let img = 'https://evogb.win/pantheonbot'; // Puedes cambiar el enlace de la imagen si deseas otra para el menú de ventas
     const botname = 'Pantheon Bot';
     const taguser = `@${m.sender.split('@')[0]}`;
     const saludo = 'Hola';

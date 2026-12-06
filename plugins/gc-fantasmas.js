@@ -23,7 +23,7 @@ total++
 sider.push(member[i])}}}
 if(total == 0) return conn.reply(m.chat, `*[⚔️] En Este Grupo No Hay Fantasmas✨🍷*`, m, rcanal)
 
- const stickerUrl = 'https://evogb.win/Menu'; 
+ const stickerUrl = 'https://evogb.win/pantheonbot'; 
 m.react('💫')
     await conn.sendFile(m.chat, stickerUrl, 'sticker.webp', '', m, null);
 

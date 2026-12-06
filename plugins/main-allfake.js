@@ -103,10 +103,10 @@ global.canalNombreM = ["Pantheon Bot", "Pantheon Bot", "Pantheon Bot"]
 global.channelRD = await getRandomChannel()
   
 global.icono = [ 
-'https://evogb.win/Menu',
-'https://evogb.win/Menu',
-'https://evogb.win/Menu',
-'https://evogb.win/Menu',
+'https://evogb.win/pantheonbot',
+'https://evogb.win/pantheonbot',
+'https://evogb.win/pantheonbot',
+'https://evogb.win/pantheonbot',
 ].getRandom()
 
 global.urls = [

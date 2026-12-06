@@ -46,7 +46,7 @@ let handler = async (m, { conn, usedPrefix, command }) => {
 
     txt += `> 📌 *Panel de control del bot.*`;
 
-    let imgUrl = 'https://evogb.win/Menu';
+    let imgUrl = 'https://evogb.win/pantheonbot';
 
     await conn.sendMessage(m.chat, {
         image: { url: imgUrl },

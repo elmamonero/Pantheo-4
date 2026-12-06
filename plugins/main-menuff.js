@@ -49,7 +49,7 @@ let handler = async (m, { conn, usedPrefix }) => {
     ├❧ 🎮 ${usedPrefix}reglaslideres2  
     ╰───── • 🌟 • ─────╯`;  
 
-    let img = 'https://evogb.win/Menu';  
+    let img = 'https://evogb.win/pantheonbot';  
 
     await conn.sendMessage(m.chat, {  
         image: { url: img },  

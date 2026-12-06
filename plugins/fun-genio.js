@@ -45,8 +45,8 @@ let handler = async (m, { conn, text }) => {
   ]
 
   const imagenes = [
-    'https://evogb.win/Menu',
-    'https://evogb.win/Menu',
+    'https://evogb.win/pantheonbot',
+    'https://evogb.win/pantheonbot',
   ]
 
   const respuesta = respuestas[Math.floor(Math.random() * respuestas.length)]
