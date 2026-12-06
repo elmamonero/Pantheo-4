@@ -233,16 +233,22 @@ export async function handler(chatUpdate) {
 
 const groupMetadata = (m.isGroup ? ((conn.chats[m.chat] || {}).metadata || await this.groupMetadata(m.chat).catch(_ => null)) : {}) || {}
 const participants = (m.isGroup ? groupMetadata.participants : []) || []    
-const normalizeJid = jid => jid?.replace(/[^0-9]/g, '')
-const cleanJid = jid => jid?.split(':')[0] || ''
-const senderNum = normalizeJid(m.sender)
-const botNums = [this.user?.jid, this.user?.lid].map(j => normalizeJid(cleanJid(j)))
-const user = m.isGroup 
-  ? participants.find(u => normalizeJid(u.id) === senderNum) 
-  : {}
-const bot = m.isGroup 
-  ? participants.find(u => botNums.includes(normalizeJid(u.id))) 
-  : {}
+
+// solo la parte numérica del usuario, ignorando ":dispositivo" y el servidor
+const normalizeJid = jid => (typeof jid === 'string' ? jid.split('@')[0].split(':')[0].replace(/\D/g, '') : '')
+
+// el remitente puede aparecer como número o como LID
+const senderIds = [m.sender, m.senderAlt, m.key?.participant, m.key?.participantAlt]
+  .map(normalizeJid).filter(Boolean)
+const botIds = [this.user?.jid, this.user?.id, this.user?.lid]
+  .map(normalizeJid).filter(Boolean)
+
+// un miembro coincide si CUALQUIERA de sus ids coincide
+const matchMember = (u, ids) => [u.id, u.phoneNumber, u.jid, u.lid]
+  .map(normalizeJid).some(n => n && ids.includes(n))
+
+const user = m.isGroup ? (participants.find(u => matchMember(u, senderIds)) || {}) : {}
+const bot = m.isGroup ? (participants.find(u => matchMember(u, botIds)) || {}) : {}
 
 const isRAdmin = user?.admin === 'superadmin'
 const isAdmin = isRAdmin || user?.admin === 'admin'
