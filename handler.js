@@ -43,7 +43,7 @@ export async function handler(chatUpdate) {
                 if (!user.premium) 
                     user.premiumTime = 0
                 if (!('registered' in user))
-                    user.registered = true
+                    user.registered = false // CAMBIO 1: antes true
                 if (!user.registered) {
                     if (!('name' in user))
                         user.name = m.name
@@ -76,7 +76,7 @@ export async function handler(chatUpdate) {
                 global.db.data.users[m.sender] = {
                     exp: 0,
                     diamantes: 15,
-                    registered: true,
+                    registered: false, // CAMBIO 2: antes true
                     name: m.name,
                     description: '',
                     age: -1,
@@ -254,15 +254,6 @@ const isRAdmin = user?.admin === 'superadmin'
 const isAdmin = isRAdmin || user?.admin === 'admin'
 const isBotAdmin = !!bot?.admin || bot?.admin === 'admin'
 
-/*
-        const groupMetadata = (m.isGroup ? ((conn.chats[m.chat] || {}).metadata || await this.groupMetadata(m.chat).catch(_ => null)) : {}) || {}
-        const participants = (m.isGroup ? groupMetadata.participants : []) || []
-        const user = (m.isGroup ? participants.find(u => conn.decodeJid(u.id) === m.sender) : {}) || {}
-        const bot = (m.isGroup ? participants.find(u => conn.decodeJid(u.id) == this.user.jid) : {}) || {}
-        const isRAdmin = user?.admin == 'superadmin' || false
-        const isAdmin = isRAdmin || user?.admin == 'admin' || false
-        const isBotAdmin = bot?.admin || false*/
-
         // 🚫 BLOQUEO INSTANTÁNEO DE USUARIOS BANEADOS
         if (_user && _user.banned && !isROwner && !m.fromMe) {
             return;
@@ -348,36 +339,35 @@ const isBotAdmin = !!bot?.admin || bot?.admin === 'admin'
                             false
 
                 if (!isAccept) {
-continue
-}
-m.plugin = name
-if (m.chat in global.db.data.chats || m.sender in global.db.data.users) {
-let chat = global.db.data.chats[m.chat]
-let user = global.db.data.users[m.sender]
-if (!['owner-unbanchat.js'].includes(name) && chat && chat.isBanned && !isROwner) return // Except this
-if (name != 'owner-unbanchat.js' && name != 'owner-exec.js' && name != 'owner-exec2.js' && name != 'tool-delete.js' && chat?.isBanned && !isROwner) return 
-if (m.text && user.banned && !isROwner) {
-if (user.antispam > 2) return
-m.reply(`*🚫 Está baneado(a), no puede usar los comandos de este bot!*\n\n${user.bannedReason ? `\n💌 *Motivo:* 
+                    continue
+                }
+                m.plugin = name
+                if (m.chat in global.db.data.chats || m.sender in global.db.data.users) {
+                    let chat = global.db.data.chats[m.chat]
+                    let user = global.db.data.users[m.sender]
+                    if (!['owner-unbanchat.js'].includes(name) && chat && chat.isBanned && !isROwner) return // Except this
+                    if (name != 'owner-unbanchat.js' && name != 'owner-exec.js' && name != 'owner-exec2.js' && name != 'tool-delete.js' && chat?.isBanned && !isROwner) return 
+                    if (m.text && user.banned && !isROwner) {
+                        if (user.antispam > 2) return
+                        m.reply(`*🚫 Está baneado(a), no puede usar los comandos de este bot!*\n\n${user.bannedReason ? `\n💌 *Motivo:* 
 ${user.bannedReason}` : '💌 *Motivo:* Sin Especificar'}\n\n⚠️ *Si cree que es un error contacte con mi creador:*\n- Wa.me/51927238856`)
-user.antispam++        
-return
-}
+                        user.antispam++        
+                        return
+                    }
 
-//Modoadmin
-let hl = global.prefix 
-let adminMode = chat.modoadmin
-let isPotentialCommand = plugins.botAdmin || plugins.admin || plugins.group || plugins || noPrefix || hl || m.text.slice(0, 1) == hl || plugins.command
+                    //Modoadmin
+                    let hl = global.prefix 
+                    let adminMode = chat.modoadmin
+                    let isPotentialCommand = plugins.botAdmin || plugins.admin || plugins.group || plugins || noPrefix || hl || m.text.slice(0, 1) == hl || plugins.command
 
-if (adminMode && !isOwner && !isROwner && m.isGroup && !isAdmin && isPotentialCommand) return
+                    if (adminMode && !isOwner && !isROwner && m.isGroup && !isAdmin && isPotentialCommand) return
 
-//Antispam 2                
-/*if (user.antispam2 && isROwner) return
-let time = global.db.data.users[m.sender].spam + 3000
-if (new Date - global.db.data.users[m.sender].spam < 3000) return console.log(`[ SPAM ]`)*/
-global.db.data.users[m.sender].spam = new Date * 1
-}
-              //  m.plugin = name
+                    //Antispam 2                
+                    /*if (user.antispam2 && isROwner) return
+                    let time = global.db.data.users[m.sender].spam + 3000
+                    if (new Date - global.db.data.users[m.sender].spam < 3000) return console.log(`[ SPAM ]`)*/
+                    global.db.data.users[m.sender].spam = new Date * 1
+                }
                 if (m.chat in global.db.data.chats || m.sender in global.db.data.users) {
                     let chat = global.db.data.chats[m.chat]
                     let user = global.db.data.users[m.sender]
@@ -422,12 +412,15 @@ global.db.data.users[m.sender].spam = new Date * 1
                 if (plugin.private && m.isGroup) {
                     fail('private', m, this)
                     continue
-}
-             // if (plugin.register == true && _user.registered == true) { 
-             // fail('unreg', m, this)
-          //  continue
-          // }
-             m.isCommand = true
+                }
+
+                // CAMBIO 3: bloqueo para usuarios no registrados
+                if (plugin.register == true && _user.registered == false) { 
+                    fail('unreg', m, this)
+                    continue
+                }
+
+                m.isCommand = true
                 let xp = 'exp' in plugin ? parseInt(plugin.exp) : 17 
                 if (xp > 200)
                     m.reply('chirrido -_-')
@@ -469,8 +462,6 @@ global.db.data.users[m.sender].spam = new Date * 1
                     console.error(e)
                     if (e) {
                         let text = format(e)
-                        /*for (let key of Object.values(global.APIKeys))
-                            text = text.replace(new RegExp(key, 'g'), '#HIDDEN#')*/
                         m.reply(text)
                     }
                 } finally {
@@ -532,19 +523,21 @@ global.db.data.users[m.sender].spam = new Date * 1
         }
 
         try {
-     if (!opts['noprint']) await (await import(`./lib/print.js`)).default(m, this)
-} catch (e) { 
-      console.log(m, m.quoted, e)}
-       let settingsREAD = global.db.data.settings[this.user.jid] || {}  
-      if (opts['autoread']) await this.readMessages([m.key])
-      if (settingsREAD.autoread2) await this.readMessages([m.key])  
+            if (!opts['noprint']) await (await import(`./lib/print.js`)).default(m, this)
+        } catch (e) { 
+            console.log(m, m.quoted, e)
+        }
+        let settingsREAD = global.db.data.settings[this.user.jid] || {}  
+        if (opts['autoread']) await this.readMessages([m.key])
+        if (settingsREAD.autoread2) await this.readMessages([m.key])  
 
-     if (db.data.chats[m.chat].reaction && m.text.match(/(ción|navidad|aje|oso|izar|mente|pero|tion|age|ous|ate|and|but|ify|ai|adow|a|s)/gi)) {
-         let emot = pickRandom(["🍟", "😃", "😄", "😁", "😆", "🍓", "😅", "😂", "🤣", "🥲", "☺️", "😊", "😇", "🙂", "🙃", "😉", "😌", "😍", "🥰", "😘", "😗", "😙", "🌺", "🌸", "😚", "😋", "😛", "😝", "😜", "🤪", "🤨", "🌟", "🤓", "😎", "🥸", "🤩", "🥳", "😏", "💫", "😞", "😔", "😟", "😕", "🙁", "☹️", "😣", "😖", "😫", "😩", "🥺", "😢", "😭", "😤", "😠", "😡", "🤬", "🤯", "😳", "🥵", "🥶", "😶‍🌫️", "😱", "😨", "😰", "😥", "😓", "🤗", "🤔", "🫣", "🤭", "🤖", "🍭", "🤫", "🫠", "🤥", "😶", "📇", "😐", "💧", "😑", "🫨", "😬", "🙄", "😯", "😦", "😧", "😮", "😲", "🥱", "😴", "🤤", "😪", "😮‍💨", "😵", "😵‍💫", "🤐", "🥴", "🤢", "🤮", "🤧", "😷", "🤒", "🤕", "🤑", "🤠", "😈", "👿", "👺", "🧿", "🌩", "👻", "😺", "😸", "😹", "😻", "😼", "😽", "🙀", "😿", "😾", "🫶", "👍", "✌️", "🙏", "🫵", "🤏", "🤌", "☝️", "🖕", "🙏", "🫵", "🫂", "🐱", "🤹‍♀️", "🤹‍♂️", "🗿", "✨", "⚡", "🔥", "🌈", "🩷", "❤️", "🧡", "💛", "💚", "🩵", "💙", "💜", "🖤", "🩶", "🤍", "🤎", "💔", "❤️‍🔥", "❤️‍🩹", "❣️", "💕", "💞", "💓", "💗", "💖", "💘", "💝", "🚩", "👊", "⚡️", "💋", "🫰", "💅", "👑", "🐣", "🐤", "🐈"])
-       if (!m.fromMe) return this.sendMessage(m.chat, { react: { text: emot, key: m.key }})
-       }
-     function pickRandom(list) { return list[Math.floor(Math.random() * list.length)]}
-       }}
+        if (db.data.chats[m.chat].reaction && m.text.match(/(ción|navidad|aje|oso|izar|mente|pero|tion|age|ous|ate|and|but|ify|ai|adow|a|s)/gi)) {
+            let emot = pickRandom(["🍟", "😃", "😄", "😁", "😆", "🍓", "😅", "😂", "🤣", "🥲", "☺️", "😊", "😇", "🙂", "🙃", "😉", "😌", "😍", "🥰", "😘", "😗", "😙", "🌺", "🌸", "😚", "😋", "😛", "😝", "😜", "🤪", "🤨", "🌟", "🤓", "😎", "🥸", "🤩", "🥳", "😏", "💫", "😞", "😔", "😟", "😕", "🙁", "☹️", "😣", "😖", "😫", "😩", "🥺", "😢", "😭", "😤", "😠", "😡", "🤬", "🤯", "😳", "🥵", "🥶", "😶‍🌫️", "😱", "😨", "😰", "😥", "😓", "🤗", "🤔", "🫣", "🤭", "🤖", "🍭", "🤫", "🫠", "🤥", "😶", "📇", "😐", "💧", "😑", "🫨", "😬", "🙄", "😯", "😦", "😧", "😮", "😲", "🥱", "😴", "🤤", "😪", "😮‍💨", "😵", "😵‍💫", "🤐", "🥴", "🤢", "🤮", "🤧", "😷", "🤒", "🤕", "🤑", "🤠", "😈", "👿", "👺", "🧿", "🌩", "👻", "😺", "😸", "😹", "😻", "😼", "😽", "🙀", "😿", "😾", "🫶", "👍", "✌️", "🙏", "🫵", "🤏", "🤌", "☝️", "🖕", "🙏", "🫵", "🫂", "🐱", "🤹‍♀️", "🤹‍♂️", "🗿", "✨", "⚡", "🔥", "🌈", "🩷", "❤️", "🧡", "💛", "💚", "🩵", "💙", "💜", "🖤", "🩶", "🤍", "🤎", "💔", "❤️‍🔥", "❤️‍🩹", "❣️", "💕", "💞", "💓", "💗", "💖", "💘", "💝", "🚩", "👊", "⚡️", "💋", "🫰", "💅", "👑", "🐣", "🐤", "🐈"])
+            if (!m.fromMe) return this.sendMessage(m.chat, { react: { text: emot, key: m.key }})
+        }
+        function pickRandom(list) { return list[Math.floor(Math.random() * list.length)]}
+    }
+}
 
 global.dfail = (type, m, conn) => {
 
