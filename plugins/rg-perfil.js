@@ -13,19 +13,23 @@ var handler = async (m, { conn }) => {
 
     let pp = await conn.profilePictureUrl(who, 'image').catch(_ => 'https://cdn.russellxz.click/3cf1a4dc.jpg')
 
-    // Datos del usuario consultado (no del que escribe)
     let userData = global.db.data.users[who]
-    if (!userData) return m.reply('*⚠️ Ese usuario no está registrado en mi base de datos.*')
+    if (!userData) return m.reply('*⚠️ Ese usuario no está en mi base de datos.*')
 
-    let { premium, level, description, diamantes, exp, registered, age, role } = userData
+    let { premium, level, description, diamantes, exp, registered, age, role, fechaNacimiento, habilidades } = userData
 
-    age = age || 'Sin especificar'
+    age = (age && age > 0) ? age : 'Sin especificar'
     description = description || 'Sin descripción'
+    fechaNacimiento = fechaNacimiento || 'Sin especificar'
 
-    // Nombre registrado primero; si no existe, el nombre de WhatsApp
-    let username = (registered && userData.regName)
-        ? userData.regName
+    let savedName = userData.regName || userData.name
+    let username = (registered && savedName)
+        ? savedName
         : await conn.getName(who)
+
+    let habTxt = (habilidades && habilidades.length)
+        ? habilidades.map(h => `${h.nombre} (Nv. ${h.nivel})`).join(', ')
+        : 'Ninguna'
 
     let noprem = `
 ˏˋ───･ ｡ﾟ☆: *.☽.* :☆ﾟ｡ ･───ˊˎ
@@ -34,9 +38,11 @@ var handler = async (m, { conn }) => {
 👤 *Nombre:* ${username}
 🏷️ *Tag:* @${who.replace(/@.+/, '')}
 🍒 *Edad:* ${age}
+🎂 *Nacimiento:* ${fechaNacimiento}
 💌 *Registrado:* ${registered ? '✅' : '❌'}
 🪪 *Premium:* ${premium ? '✅' : '❌'}
 📝 *Descripción:* ${description}
+🌀 *Habilidades:* ${habTxt}
 
 
 ╭─• *\`𝐑𝐄𝐂𝐔𝐑𝐒𝐎𝐒\`*
@@ -51,6 +57,7 @@ var handler = async (m, { conn }) => {
 
     let prem = `╭─⪩ 𓆩 𝐔𝐒𝐔𝐀𝐑𝐈𝐎 𝐏𝐑𝐄𝐌𝐈𝐔𝐌 𓆪
 │⧼👤⧽ *Usᴜᴀʀɪᴏ:* ${username}
+│⧼🎂⧽ *Nᴀᴄɪᴍɪᴇɴᴛᴏ:* ${fechaNacimiento}
 │⧼💌⧽ *Rᴇɢɪsᴛʀᴀᴅᴏ:* ${registered ? '✅' : '❌'}
 │⧼🔱⧽ *Rᴏʟ:* Vip 👑
 ╰─────────────⪩
