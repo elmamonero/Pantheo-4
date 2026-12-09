@@ -267,6 +267,8 @@ conn.connectionUpdate = connectionUpdate.bind(global.conn)
 conn.credsUpdate = saveCreds.bind(global.conn, true)
 
 conn.ev.on('messages.upsert', conn.handler)
+global.ultimoMensaje = Date.now()
+conn.ev.on('messages.upsert', () => { global.ultimoMensaje = Date.now() })
 conn.ev.on('connection.update', conn.connectionUpdate)
 conn.ev.on('creds.update', conn.credsUpdate)
 isInit = false
@@ -382,6 +384,15 @@ if (global.stopped === 'close' || !global.conn || !global.conn.user) return
 clearTmp()
 console.log(chalk.bold.cyanBright(`\n╭» ❍ MULTIMEDIA ❍\n│→ ARCHIVOS DE LA CARPETA TMP ELIMINADAS\n╰― ― ― ― ― ― ― ― ― ― ― ― ― ― ― ― ― ― ― ⌫ ♻`))
 }, 1000 * 60 * 4) // 4 min
+
+// Vigilante: si pasan 30 min sin recibir ningún mensaje, reconecta (no borra sesiones)
+setInterval(async () => {
+if (!global.conn?.user) return
+if (Date.now() - global.ultimoMensaje < 1000 * 60 * 30) return
+console.log(chalk.bold.yellowBright('\n⚠︎ 30 MIN SIN MENSAJES, RECONECTANDO...'))
+global.ultimoMensaje = Date.now()
+await global.reloadHandler(true).catch(console.error)
+}, 1000 * 60 * 5)
 
 _quickTest().then(() => conn.logger.info(chalk.bold(`✦  H E C H O\n`.trim()))).catch(console.error)
 
