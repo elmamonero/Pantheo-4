@@ -213,7 +213,9 @@ console.log(chalk.bold.green('\n❀ Bot Conectado Con Éxito ❀'))
 let reason = new Boom(lastDisconnect?.error)?.output?.statusCode
 if (connection === 'close') {
 if (reason === DisconnectReason.badSession) {
-console.log(chalk.bold.cyanBright(`\n⚠︎ SIN CONEXIÓN, BORRE LA CARPETA ${global.sessions} Y ESCANEA EL CÓDIGO QR ⚠︎`))
+console.log(chalk.bold.cyanBright(`\n⚠︎ ERROR 500, RECONECTANDO EN 10 SEGUNDOS (NO BORRE LAS SESIONES TODAVÍA)\nDETALLE: ${lastDisconnect?.error?.message || 'sin detalle'}`))
+await new Promise((resolve) => setTimeout(resolve, 10000))
+await global.reloadHandler(true).catch(console.error)
 } else if (reason === DisconnectReason.connectionClosed) {
 console.log(chalk.bold.magentaBright(`\n╭┄┄┄┄┄┄┄┄┄┄┄┄┄┄ • • • ┄┄┄┄┄┄┄┄┄┄┄┄┄┄ ☹\n┆ ⚠︎ CONEXION CERRADA, RECONECTANDO....\n╰┄┄┄┄┄┄┄┄┄┄┄┄┄┄ • • • ┄┄┄┄┄┄┄┄┄┄┄┄┄┄ ☹`))
 await global.reloadHandler(true).catch(console.error)
